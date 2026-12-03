@@ -61,9 +61,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASELINE_REF: ${{ inputs.baseline_ref || 'master' }}
           CANDIDATE_REF: ${{ inputs.candidate_ref || github.sha }}
-          # On a push the extra legs isolate mongorestore's batch size and
-          # measure a lower archive level on the candidate itself.
-          CANDIDATE_ENV: ${{ github.event_name == 'push' && 'MONGORESTORE_BATCH_SIZE=1000;SEFARIA_ZSTD_LEVEL=16' || inputs.candidate_env }}
+          # On a push the extra legs prove the links knobs off/on give the same
+          # bytes, and measure a lower archive level on the candidate itself.
+          CANDIDATE_ENV: ${{ github.event_name == 'push' && 'SEFARIA_LINKS_REF_CACHE=0 SEFARIA_LINKS_PREFETCH_DOCS=0;SEFARIA_ZSTD_LEVEL=16' || inputs.candidate_env }}
         shell: bash
         run: |
           set -euo pipefail
@@ -192,7 +192,21 @@ jobs:
           # The leg's pairs also reach docker-compose.yml's own interpolation
           # (e.g. MONGO_WT_CACHE_GB / MONGO_MEMORY_LIMIT for the mongod service).
           for pair in $LEG_ENV; do export "$pair"; done
-          docker compose -f docker-compose.yml -f bench.override.yml up --abort-on-container-exit --exit-code-from exporter --no-attach mongodb
+          # One retry from a clean slate.  master's index pass dies on a
+          # 300 s client socket timeout on slower runners (2 of 4 baseline
+          # legs in runs 47181930129 and 47211307620); without a baseline there
+          # is nothing to compare.  The retry is reported, never hidden.
+          for attempt in 1 2; do
+            if docker compose -f docker-compose.yml -f bench.override.yml up --abort-on-container-exit --exit-code-from exporter --no-attach mongodb; then
+              echo "attempts=$attempt" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::${{ matrix.leg }}: pipeline attempt $attempt failed"
+            [ "$attempt" -lt 2 ] || exit 1
+            docker compose -f docker-compose.yml -f bench.override.yml logs --timestamps --no-log-prefix --no-color exporter > "../exporter-attempt-$attempt.log" 2>&1 || true
+            docker compose -f docker-compose.yml -f bench.override.yml down --volumes --remove-orphans
+            sudo rm -rf exports output
+          done
 
       - name: Collect timestamped exporter log
         if: always()
@@ -235,6 +249,7 @@ jobs:
           generation_end="$(curl -fsSI https://storage.googleapis.com/sefaria-mongo-backup/dump_small.tar.gz \
             | tr -d '\r' | awk -F': ' 'tolower($1)=="x-goog-generation"{print $2}')"
           sefaria_sha="$(jq -r .sefaria_project_sha leg/exports/metadata/link-visibility-v1.json)"
+          [ -f exporter-attempt-1.log ] && cp exporter-attempt-1.log result/
           jq -n --arg leg "$LEG" --arg exporter "$LEG_SHA" --arg sefaria "$sefaria_sha" \
                 --arg g0 "$DUMP_GENERATION" --arg g1 "$generation_end" \
                 --argjson job "$(( $(date +%s) - JOB_START ))" \

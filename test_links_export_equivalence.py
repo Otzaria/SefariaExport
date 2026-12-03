@@ -418,6 +418,40 @@ class LinksExportEquivalenceTest(unittest.TestCase):
          "SEFARIA_LINKS_BATCH_SIZE": "1000"},
     )
 
+    def test_a_non_idempotent_upstream_ref_is_called_exactly_as_before(self):
+        """Upstream Ref() can raise on its FIRST call for a tref and succeed on
+        the next (export benchmark run 47211307620: "Nefesh David on Zohar
+        1:238a").  The release drops such a row as unparsable; any extra Ref()
+        call - a retry, a "fast path" that re-parses - writes it instead.  The
+        call sequence per side must stay exactly one Ref() per tref, in order,
+        whatever the knobs."""
+        flaky = {"Exodus 3:4", "Rashi on Genesis 1:1:1"}
+
+        class FlakyRef(StubRef):
+            seen = set()
+
+            def __init__(self, tref):
+                if tref in flaky and tref not in FlakyRef.seen:
+                    FlakyRef.seen.add(tref)
+                    type(self).calls += 1
+                    raise StubInputError(tref)
+                super().__init__(tref)
+
+        for env in self.KNOBS:
+            with self.subTest(env=env):
+                FlakyRef.seen = set()
+                with mock.patch(__name__ + ".StubRef", FlakyRef):
+                    oracle_docs = link_docs()
+                    expected = self.run_export(load_oracle(), oracle_docs)
+                FlakyRef.seen = set()
+                with mock.patch(__name__ + ".StubRef", FlakyRef):
+                    actual = self.run_export(run_exports, link_docs(), env)
+                self.assertGreater(expected["stats"]["counts"]["refs_unparsable"],
+                                   self.run_export(load_oracle(), link_docs())["stats"]["counts"]["refs_unparsable"],
+                                   "the flaky refs must really drop rows in the oracle")
+                self.assertEqual(expected["files"], actual["files"])
+                self.assertEqual(expected["stats"], actual["stats"])
+
     def test_every_branch_is_byte_identical(self):
         for env in self.KNOBS:
             with self.subTest(env=env):

@@ -1300,18 +1300,16 @@ def run_links_export_extended() -> dict:
                 print(f"⚠️  malformed refs on link {link.get('_id')}: {refs!r}")
             else:
                 try:
-                    # Fast path for the ~99.99% of rows whose two refs both
-                    # parse; anything else takes the full parse_link_refs
-                    # route, which re-parses deterministically from scratch.
-                    try:
-                        oref1 = parse(refs[0])
-                        oref2 = parse(refs[1])
-                        tref1 = refs[0]
-                        tref2 = refs[1]
-                        rules = None
-                    except InputError:
-                        (oref1, oref2), (tref1, tref2), rules = parse_link_refs(
-                            refs, parse, InputError)
+                    # Exactly one Ref() per side, in order, as before issue #8.
+                    # Not a "parse both, then retry through parse_link_refs"
+                    # fast path: upstream Ref() is not idempotent. The export
+                    # benchmark (run 47211307620) found refs whose FIRST
+                    # Ref() in a process raises InputError and whose second
+                    # succeeds (e.g. "Nefesh David on Zohar 1:238a"), so a
+                    # retry turned 3 rows the release drops into written rows
+                    # and changed links14.csv, both aggregates and the report.
+                    (oref1, oref2), (tref1, tref2), rules = parse_link_refs(
+                        refs, parse, InputError)
                 except InputError:
                     # Upstream drops these on the floor.  Keep the count and every pair
                     # (a few hundred), grouped by the side that failed, so a shipped
