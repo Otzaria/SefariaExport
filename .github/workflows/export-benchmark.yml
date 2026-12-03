@@ -61,9 +61,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASELINE_REF: ${{ inputs.baseline_ref || 'master' }}
           CANDIDATE_REF: ${{ inputs.candidate_ref || github.sha }}
-          # On a push the extra leg measures the links-export tuning knobs that
-          # stay off by default until a runner shows their gain and RSS.
-          CANDIDATE_ENV: ${{ github.event_name == 'push' && 'SEFARIA_LINKS_REF_CACHE=4000000 SEFARIA_LINKS_PREFETCH_DOCS=100000;SEFARIA_ZSTD_LEVEL=16;MONGO_WT_CACHE_GB=4.5 MONGO_MEMORY_LIMIT=7g' || inputs.candidate_env }}
+          # On a push the extra legs isolate mongorestore's batch size and
+          # measure a lower archive level on the candidate itself.
+          CANDIDATE_ENV: ${{ github.event_name == 'push' && 'MONGORESTORE_BATCH_SIZE=1000;SEFARIA_ZSTD_LEVEL=16' || inputs.candidate_env }}
         shell: bash
         run: |
           set -euo pipefail
@@ -246,6 +246,9 @@ jobs:
             if [ -d "leg/output/$dir" ]; then cp -a "leg/output/$dir" "result/$dir"; fi
           done
           cp leg/output/manifest.txt result/manifest.txt
+          # The parts of the tree a links/metadata difference would be in,
+          # kept so a failed comparison can be diffed row by row (~45 MB).
+          tar -C leg/exports -cf - links metadata | zstd -10 -T0 -q -o result/links_metadata.tar.zst
 
       - name: Upload the leg's measurements
         if: always()

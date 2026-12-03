@@ -935,9 +935,21 @@ _PROGRESS_CLOCK_EVERY = 1024
 
 _ROW_SKIPPED = object()
 
-# Tuning knobs, all off/driver-default unless set. Each one changes how fast
-# the rows arrive, never which rows or in which order (see the equivalence
-# tests in test_links_export_equivalence.py).
+# Tuning knobs. Each one changes how fast the rows arrive, never which rows or
+# in which order (see the equivalence tests in test_links_export_equivalence.py
+# and the export benchmark, whose legs with and without them wrote the same
+# 16,568 files byte for byte).
+#
+# Defaults measured on GitHub runners (export benchmark run 47202654138, same
+# dump generation and Sefaria-Project commit on every leg):
+#   cache 0, prefetch 0           links 514-521 s (fetch 80-84 s, rows 433-434 s)
+#   cache 4,000,000 + prefetch    links 250 s (fetch 6 s, rows 243 s),
+#     100,000                     exporter peak RSS 2.7 GiB instead of 1.7 GiB
+# The cache keeps one small view per distinct ref string; the corpus has
+# 3,016,688 of them, so 4M never evicts.  The prefetch thread overlaps mongod's
+# cursor work with the row loop.  `0` switches either off.
+LINKS_REF_CACHE_DEFAULT = 4_000_000
+LINKS_PREFETCH_DEFAULT = 100_000
 LINKS_BATCH_SIZE_ENV = "SEFARIA_LINKS_BATCH_SIZE"
 LINKS_REF_CACHE_ENV = "SEFARIA_LINKS_REF_CACHE"
 LINKS_PREFETCH_ENV = "SEFARIA_LINKS_PREFETCH_DOCS"
@@ -1184,8 +1196,8 @@ def run_links_export_extended() -> dict:
 
     # Knobs first: a bad value fails here, before 5.2M rows, not after.
     batch_size = env_int(LINKS_BATCH_SIZE_ENV, 0, _BATCH_SIZE_RANGE)
-    ref_cache_entries = env_int(LINKS_REF_CACHE_ENV, 0, _REF_CACHE_RANGE)
-    prefetch_docs = env_int(LINKS_PREFETCH_ENV, 0, _PREFETCH_RANGE)
+    ref_cache_entries = env_int(LINKS_REF_CACHE_ENV, LINKS_REF_CACHE_DEFAULT, _REF_CACHE_RANGE)
+    prefetch_docs = env_int(LINKS_PREFETCH_ENV, LINKS_PREFETCH_DEFAULT, _PREFETCH_RANGE)
 
     # Authoritative sets, straight from Sefaria's own helpers. Hoisted out of
     # the row loop: they are lru_cached but this runs millions of times.

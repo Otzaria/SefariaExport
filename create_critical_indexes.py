@@ -43,9 +43,32 @@ Knobs (all optional):
                                         runs at most 3 user index builds)
   SEFARIA_INDEX_BUILD_MEMORY_MB=0       maxIndexBuildMemoryUsageMegabytes for
                                         the build (0 = leave the server value)
-  SEFARIA_INDEX_SET=full|export         `export` builds only the reviewed
-                                        subset in SEFARIA_EXPORT_INDEX_SET_FILE
-                                        (default: off; falls back to full)
+  SEFARIA_INDEX_SET=read|full|export    `read` (default): upstream's full set
+                                        for every collection the export reads
+                                        (SEFARIA_EXPORT_READ_COLLECTIONS_FILE),
+                                        plus `topics.slug`; nothing for the
+                                        rest.  `full`: exactly upstream's 120.
+                                        `export`: the reviewed per-index subset
+                                        in SEFARIA_EXPORT_INDEX_SET_FILE.
+
+The `read` set (issue #8, E04).  The export benchmark profiled every query of
+a full export (mongo_query_profile.py, 192,513 operations): it reads 13
+collections and never touches the others.  One of the others, `webpages`, cost
+356 s of the 358 s index pass on its own (3 multikey indexes over ~5 GB) while
+`links` took 108 s; nothing the export queries ever used them.  Collections
+the export reads get every upstream spec, so no query plan the export runs can
+change.  A collection that gets no index is listed in index_set_state.json and
+verify_unread_collections.py fails the run after the export if anything ran a
+collection scan on it ($collStats queryExecStats) — i.e. if a newer upstream
+started reading it, the run stops instead of exporting with a plan that the
+full set would not have used.
+
+`topics.slug` is the one index upstream does not define.  The profile showed
+`topics.find({slug}).limit(n)` 12,062 times as a COLLSCAN over 40,659 docs
+(39 s profiled).  Equality on one field, no sort: an index scan returns equal
+keys in RecordId order, and a WiredTiger collection scan walks RecordId order,
+so both return the same documents in the same order.  The only other topics
+query (`{subclass}` for authors.json) cannot use it.
 """
 import concurrent.futures
 import json
@@ -82,6 +105,9 @@ from links_query import explain_command as links_explain_command
 DEFAULT_PARALLELISM = 2
 DEFAULT_BUILD_MEMORY_MB = 0
 INDEX_SET_FILE_DEFAULT = "export_index_set.json"
+READ_COLLECTIONS_FILE_DEFAULT = "export_read_collections.json"
+INDEX_STATE_FILE_DEFAULT = "index_set_state.json"
+DEFAULT_INDEX_SET = "read"
 
 Spec = namedtuple("Spec", "collection args kwargs")
 
@@ -177,7 +203,45 @@ def group_by_collection(specs) -> "OrderedDict[str, list]":
 # ---------------------------------------------------------------------------
 # Optional reduced set (SEFARIA_INDEX_SET=export).  OFF by default.
 # ---------------------------------------------------------------------------
-def select_index_set(specs, mode, set_file):
+# Indexes the export needs that upstream does not define; see the module
+# docstring for the equivalence argument.  Built only with the `read` set.
+EXPORT_EXTRA_SPECS = (Spec("topics", (["slug"],), {}),)
+
+
+def select_read_set(specs, read_file):
+    """Upstream's specs for every collection the export reads, plus the extras.
+
+    Returns (specs, "read"), or (all specs, "full") on any doubt about the file.
+    """
+    try:
+        with open(read_file, encoding="utf-8") as handle:
+            read = json.load(handle)["collections"]
+        if (not isinstance(read, list) or not read
+                or not all(isinstance(name, str) and name for name in read)):
+            raise ValueError("`collections` must be a non-empty list of names")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        log(f"⚠️  SEFARIA_INDEX_SET=read but {read_file} is unusable ({error}); "
+            "falling back to the full upstream set.")
+        return list(specs), "full"
+    read = set(read)
+    if "links" not in read:
+        log(f"⚠️  {read_file} does not list `links`; falling back to the full upstream set.")
+        return list(specs), "full"
+    chosen = [spec for spec in specs if spec.collection in read]
+    present = {(spec.collection, index_name(spec)) for spec in chosen}
+    for extra in EXPORT_EXTRA_SPECS:
+        if (extra.collection, index_name(extra)) not in present:
+            chosen.append(extra)
+            present.add((extra.collection, index_name(extra)))
+    skipped = sorted({spec.collection for spec in specs} - read)
+    log(f"ℹ️  SEFARIA_INDEX_SET=read: {len(chosen)} spec(s) on the {len(read)} collection(s) "
+        f"the export reads ({len(specs)} upstream specs on "
+        f"{len({spec.collection for spec in specs})} collections); no index on "
+        f"{len(skipped)}: {', '.join(skipped)}")
+    return chosen, "read"
+
+
+def select_index_set(specs, mode, set_file, read_file=None):
     """Return (specs_to_build, effective_mode).
 
     `export` keeps only the upstream specs named in a reviewed JSON file
@@ -187,9 +251,11 @@ def select_index_set(specs, mode, set_file):
     """
     if mode == "full":
         return list(specs), "full"
+    if mode == "read":
+        return select_read_set(specs, read_file or READ_COLLECTIONS_FILE_DEFAULT)
     if mode != "export":
         raise SystemExit(
-            f"❌ Unknown SEFARIA_INDEX_SET={mode!r}; use 'full' (default) or 'export'.")
+            f"❌ Unknown SEFARIA_INDEX_SET={mode!r}; use 'read' (default), 'full' or 'export'.")
     try:
         with open(set_file, encoding="utf-8") as handle:
             wanted = {(item["collection"], item["name"])
@@ -530,7 +596,31 @@ def build_client(settings, db_name):
     return client, client[db_name]
 
 
-def ensure_and_verify_indexes(ensure_indices, db, env=None, report_path=None) -> dict:
+def write_index_state(path, upstream_specs, built_specs, index_set) -> None:
+    """Which upstream collections got no index, for verify_unread_collections.py.
+
+    Written (atomically) before anything is built and rewritten after, so a
+    crash can never leave a previous run's list behind.  Lives in the
+    workspace, never under exports/.
+    """
+    if not path:
+        return
+    built = {spec.collection for spec in built_specs or ()}
+    upstream = {spec.collection for spec in upstream_specs or ()}
+    state = {
+        "schema": 1,
+        "index_set": index_set,
+        "unindexed_collections": sorted(upstream - built),
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp, path)
+
+
+def ensure_and_verify_indexes(ensure_indices, db, env=None, report_path=None,
+                              state_path=None) -> dict:
     env = os.environ if env is None else env
     build = env.get("SEFARIA_INDEX_BUILD", "batched")
     if build not in ("batched", "upstream"):
@@ -549,6 +639,10 @@ def ensure_and_verify_indexes(ensure_indices, db, env=None, report_path=None) ->
                 f"({type(error).__name__}: {error}); running ensure_indices() unchanged instead.")
             report["mode"] = "upstream (capture failed)"
 
+    # Until the build has decided otherwise, every upstream collection counts
+    # as indexed (the guard then checks nothing); a crash before the decision
+    # therefore never leaves an older list behind.
+    write_index_state(state_path, specs, specs, "pending")
     started = time.monotonic()
     if specs is None:
         # The upstream pass may take minutes and exposes no progress callback.
@@ -559,11 +653,13 @@ def ensure_and_verify_indexes(ensure_indices, db, env=None, report_path=None) ->
         parallelism = int(env.get("SEFARIA_INDEX_BUILD_PARALLELISM", DEFAULT_PARALLELISM))
         memory_mb = int(env.get("SEFARIA_INDEX_BUILD_MEMORY_MB", DEFAULT_BUILD_MEMORY_MB))
         chosen, index_set = select_index_set(
-            specs, env.get("SEFARIA_INDEX_SET", "full"),
-            env.get("SEFARIA_EXPORT_INDEX_SET_FILE", INDEX_SET_FILE_DEFAULT))
+            specs, env.get("SEFARIA_INDEX_SET", DEFAULT_INDEX_SET),
+            env.get("SEFARIA_EXPORT_INDEX_SET_FILE", INDEX_SET_FILE_DEFAULT),
+            env.get("SEFARIA_EXPORT_READ_COLLECTIONS_FILE", READ_COLLECTIONS_FILE_DEFAULT))
         report.update(index_set=index_set, parallelism=parallelism,
                       build_memory_mb=memory_mb, upstream_specs=len(specs),
                       built_specs=len(chosen))
+        write_index_state(state_path, specs, chosen, index_set)
         with build_memory_limit(db, memory_mb):
             report["build"] = build_indexes(db, chosen, parallelism)
     elapsed = time.monotonic() - started
@@ -576,14 +672,15 @@ def ensure_and_verify_indexes(ensure_indices, db, env=None, report_path=None) ->
     try:
         report["links_plan"] = _report_plan(db)
     except RuntimeError:
-        if report.get("index_set") != "export":
+        if report.get("index_set") not in ("export", "read"):
             raise
         # The reduced set's explicit fallback: build everything, verify again.
-        log("⚠️  The export index set does not serve the links export; "
+        log("⚠️  The reduced index set does not serve the links export; "
             "building the full upstream set and verifying again.")
-        report["index_set"] = "export→full"
+        report["index_set"] = report["index_set"] + "→full"
         with build_memory_limit(db, report["build_memory_mb"]):
             report["fallback_build"] = build_indexes(db, specs, report["parallelism"])
+        write_index_state(state_path, specs, specs, report["index_set"])
         report["links_plan"] = _report_plan(db)
     finally:
         _write_report(report_path, report)
@@ -610,9 +707,16 @@ def main() -> int:
     # Resolve a relative set file before chdir into the upstream checkout.
     set_file = os.environ.get("SEFARIA_EXPORT_INDEX_SET_FILE")
     env = dict(os.environ)
+    here = os.path.dirname(os.path.abspath(__file__))
     env["SEFARIA_EXPORT_INDEX_SET_FILE"] = os.path.abspath(
-        set_file or os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                 INDEX_SET_FILE_DEFAULT))
+        set_file or os.path.join(here, INDEX_SET_FILE_DEFAULT))
+    read_file = os.environ.get("SEFARIA_EXPORT_READ_COLLECTIONS_FILE")
+    env["SEFARIA_EXPORT_READ_COLLECTIONS_FILE"] = os.path.abspath(
+        read_file or os.path.join(here, READ_COLLECTIONS_FILE_DEFAULT))
+    # Read by verify_unread_collections.py after the export; the workspace is
+    # never shipped (exports/ is, and this is not under it).
+    state_path = os.path.abspath(os.environ.get(
+        "SEFARIA_INDEX_STATE_FILE", os.path.join(workspace, INDEX_STATE_FILE_DEFAULT)))
     proj_dir = os.path.join(workspace, "Sefaria-Project")
     sys.path.insert(0, os.path.abspath(proj_dir))
     os.chdir(proj_dir)
@@ -627,7 +731,8 @@ def main() -> int:
     client, build_db = build_client(sefaria_database, sefaria_database.db.name)
     try:
         ensure_and_verify_indexes(sefaria_database.ensure_indices, build_db,
-                                  env=env, report_path=report_path)
+                                  env=env, report_path=report_path,
+                                  state_path=state_path)
     finally:
         client.close()
     return 0

@@ -223,6 +223,40 @@ only below `DISK_SKIP_CLEANUP_GIB`; below `DISK_HARD_MIN_GIB` after cleanup the
 job stops before any expensive work.
 
 
+Tuning knobs (issue #8)
+-----------------------
+Every default below is the measured, byte-safe choice; the knobs exist so the
+export benchmark (`.github/workflows/export-benchmark.yml`) can A/B them on
+the real runner.  None changes an exported byte unless stated.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SEFARIA_ZSTD_LEVEL` | `18` | zstd level for the archive (1–19). Archive bytes only. |
+| `SEFARIA_ZSTD_LONG` / `SEFARIA_ZSTD_JOB` / `SEFARIA_ZSTD_OVLOG` | `27` / `16M` / `6` | zstd geometry. The window is capped at 27: every consumer decodes with zstd's default limit. |
+| `SEFARIA_INDEX_BUILD` | batched | `upstream` runs Sefaria's one-index-at-a-time `ensure_indices()` instead. |
+| `SEFARIA_INDEX_BUILD_PARALLELISM` | `2` | Collections built concurrently (one `createIndexes` per collection). |
+| `SEFARIA_INDEX_BUILD_MEMORY_MB` | `0` | `maxIndexBuildMemoryUsageMegabytes`; 0 keeps mongod's 200 MB. |
+| `SEFARIA_INDEX_SET` | `read` | `read`: upstream's full set on the collections the export reads (`export_read_collections.json`, from the query profile) plus `topics.slug`; the others get none, and `verify_unread_collections.py` fails the run if the export scanned one of them. `full`: exactly upstream's set. `export`: a reviewed per-index subset (`SEFARIA_EXPORT_INDEX_SET_FILE`). Any doubt falls back to `full`. |
+| `SEFARIA_MONGO_PROFILE` | `0` | `1` records every query (benchmark only) into `output/profile/`. |
+| `MONGORESTORE_BATCH_SIZE` | `10000` | mongorestore `--batchSize`. Insertion workers > 1 are refused: they reorder RecordIds, hence ties in the links sort. |
+| `MONGO_WT_CACHE_GB` / `MONGO_MEMORY_LIMIT` | `4.5` / `7g` | mongod WiredTiger cache and container limit (compose interpolation; releases before issue #8 used 2.5 / 6g). |
+| `SEFARIA_DUMP_GENERATION` | latest | Pin the GCS dump object generation; provenance goes to `output/provenance/dump.json`. |
+| `SEFARIA_LINKS_BATCH_SIZE` | driver default | Links cursor batch size. |
+| `SEFARIA_LINKS_REF_CACHE` | `4000000` | Bounded per-ref cache in the links loop (~250 B/entry; the corpus has ~3.0M distinct refs). `0` = off. |
+| `SEFARIA_LINKS_PREFETCH_DOCS` | `100000` | Background cursor prefetch for the links loop. `0` = off. |
+| `SEFARIA_EXPORT_PROFILE` / `SEFARIA_PROFILE_DIR` | off / `output/profile` | cProfile a stage (`links`, a list, or `all`). |
+| `SEFARIA_EXPORT_CONTINUE_AFTER_LOSS` | `0` | `1` keeps exporting after merged/versions lost a title (diagnostics; still exits 1). |
+| `SEFARIA_CHAIN_HEAD_WORKERS` | `8` | Parallel metadata downloads in `resolve_release_chain_head.py`. |
+
+When a text is lost, `exports/metadata/export_report.json` now also carries
+`stages_not_run` (and `stage_failed` when a stage raised); a successful report
+is byte-identical to before.
+
+Reproducible archives locally: step 17 needs GNU tar's `--sort=name`.  On macOS
+`brew install gnu-tar` provides `gtar`, which the script picks up; without it
+the step warns and builds a valid but member-order-dependent archive.
+
+
 Recovering a failed publish
 ---------------------------
 When `release.yml` fails *after* its export succeeded (changelog, metadata,

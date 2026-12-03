@@ -408,7 +408,8 @@ class LinksExportEquivalenceTest(unittest.TestCase):
         return expected, actual
 
     KNOBS = (
-        {},
+        {},                                      # the defaults: cache + prefetch on
+        {"SEFARIA_LINKS_REF_CACHE": "0", "SEFARIA_LINKS_PREFETCH_DOCS": "0"},
         {"SEFARIA_LINKS_REF_CACHE": "1000"},
         {"SEFARIA_LINKS_REF_CACHE": "3"},        # cleared over and over
         {"SEFARIA_LINKS_PREFETCH_DOCS": "2000"},

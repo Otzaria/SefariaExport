@@ -87,10 +87,15 @@ class StepWrapperTest(_TempDirTest):
     @unittest.skipUnless(LINUX, "/proc/<pid>/io is Linux-only")
     def test_bytes_written_by_a_grandchild_are_counted(self):
         target = self.tmp / "blob"
-        self.step("io", "sh", "-c", f"head -c 8000000 /dev/zero > '{target}'")
+        # Plain read()/write() in a grandchild: rchar/wchar count those calls.
+        # (GNU `head` may copy with copy_file_range/splice, which they do not.)
+        code = (f"import os; s = os.open('/dev/zero', os.O_RDONLY); "
+                f"d = os.open('{target}', os.O_WRONLY | os.O_CREAT); "
+                f"[os.write(d, os.read(s, 1 << 20)) for _ in range(8)]")
+        self.step("io", "sh", "-c", f'"{sys.executable}" -c "{code}"')
         io = self.steps()[0]["io"]
-        self.assertGreaterEqual(io["wchar"], 8_000_000)
-        self.assertGreaterEqual(io["rchar"], 8_000_000)
+        self.assertGreaterEqual(io["wchar"], 8 << 20)
+        self.assertGreaterEqual(io["rchar"], 8 << 20)
 
     def test_perf_dir_under_exports_is_refused(self):
         env = dict(self.env, PERF_DIR=str(self.tmp / "exports" / "metadata"))
@@ -224,6 +229,11 @@ class EntrypointAccountingTest(unittest.TestCase):
             script = tmp / f"{name}.sh"
             script.write_text(f"#!/bin/sh\necho {name} >> ran.txt\nexit {code}\n")
             script.chmod(0o755)
+        # The one Python step the entrypoint calls by name (after 14).
+        guard_code = failing.get("14a_verify_unread_collections", 0)
+        (tmp / "verify_unread_collections.py").write_text(
+            "import sys\nopen('ran.txt', 'a').write('14a_verify_unread_collections\\n')\n"
+            f"sys.exit({guard_code})\n")
         env = dict(os.environ)
         for name in ("GITHUB_WORKSPACE", "SEFARIA_EXPORT_BASE", "PERF_DIR", "PROVENANCE_DIR",
                      "VIRTUAL_ENV", "SEFARIA_PROJECT_REF"):
@@ -245,8 +255,9 @@ class EntrypointAccountingTest(unittest.TestCase):
         self.assertTrue(report["complete"])
         names = [s["name"] for s in report["steps"]]
         # Every numbered step that ran is accounted for, plus the provenance probe.
-        self.assertEqual([n for n in self.STEPS if n not in ("01_compute_timestamp", "08_fallback_built_google_re2")],
-                         [n for n in names if n != "10a_record_environment"])
+        expected = [n for n in self.STEPS if n not in ("01_compute_timestamp", "08_fallback_built_google_re2")]
+        expected.insert(expected.index("14_run_exports") + 1, "14a_verify_unread_collections")
+        self.assertEqual(expected, [n for n in names if n != "10a_record_environment"])
         self.assertIn("10a_record_environment", names)
         environment = json.loads((tmp / "output/provenance/environment.json").read_text())
         self.assertEqual("a" * 40, environment["exporter"]["commit"])
@@ -271,6 +282,12 @@ class EntrypointAccountingTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("08_fallback_built_google_re2", ran)
         self.assertIn("18_split_archive", ran)
+
+    def test_a_tripped_unread_collection_guard_stops_before_packing(self):
+        tmp, result, ran = self.run_pipeline(failing={"14a_verify_unread_collections": 1})
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(ran[-2:], ["14_run_exports", "14a_verify_unread_collections"])
+        self.assertNotIn("15a_generate_manifest", ran)
 
     def test_an_early_failure_still_records_the_environment(self):
         tmp, result, ran = self.run_pipeline(failing={"04_download_small_dump": 2})
@@ -310,6 +327,9 @@ class RecordEnvironmentTest(unittest.TestCase):
                    SEFARIA_EXPORT_PATH=str(tmp / "exports"), MONGO_PORT="9", PROVENANCE_MONGO_TIMEOUT_MS="100")
         env.pop("SEFARIA_PROJECT_REF", None)
         env.pop("EXPORTER_IMAGE_ID", None)
+        # GitHub Actions sets GITHUB_WORKSPACE, which record_environment.py
+        # prefers over the cwd; the fixture lives in `tmp`.
+        env.pop("GITHUB_WORKSPACE", None)
         subprocess.run([sys.executable, str(ROOT / "record_environment.py")], cwd=tmp, env=env, check=True,
                        capture_output=True)
         record = json.loads((out / "environment.json").read_text())

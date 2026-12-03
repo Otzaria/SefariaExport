@@ -21,30 +21,24 @@ services:
     # Memory (issue #8, E04/E07): both numbers are compose variables so a
     # benchmark can try others without editing this file.  They are set in the
     # environment of `docker compose up` (interpolation), not in a service's
-    # `environment:`.  The defaults are the values every release so far ran with:
-    #   MONGO_WT_CACHE_GB=2.5   WiredTiger cache.
-    #   MONGO_MEMORY_LIMIT=6g   container cap: cache + concurrent index builds ×
-    #                           sorter budget (create_critical_indexes.py: 2 ×
-    #                           200 MB by default, SEFARIA_INDEX_BUILD_* knobs)
-    #                           + ~0.5 GB baseline ≈ 3.4 GB; measured mongod
-    #                           peak RSS during the batched build 0.66-1.2 GB
-    #                           (synthetic dump-sized DB, cache not yet full).
-    # The links export is a FETCH in refs.0 order over 5.2 M docs, i.e. random
-    # reads unless links + its refs.0 index fit in the cache.  Locally (mongod
-    # 6.0.20, synthetic links in an order unrelated to refs.0 — the worst case;
-    # the real dump order is unmeasured) draining the export cursor took
-    # 315-676 s at 2.5 GB (3 passes; cache full, ~1.26-1.28 M page reads each) and
-    # 85 s / 161 s at 4.5 GB (3.1 GB used, 29 k page reads in all; wall times
-    # are noisy: the host was shared with other heavy jobs).  Not made the
-    # default here: 4.5 GB needs a ~7g limit, and the exporter's own peak RSS
-    # on the runner is not yet measured.  Rules for any other pair: cache + parallelism ×
-    # sorter + ~0.5 GB under the limit; limit + exporter peak + ~1.5 GB for the
-    # runner's own processes under its 16 GiB.
-    command: ["mongod", "--quiet", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-2.5}"]
+    # `environment:`.  Defaults, measured on GitHub runners (4 vCPU, 16 GiB;
+    # export benchmark run 47202654138, same dump and Sefaria commit per leg):
+    #   MONGO_WT_CACHE_GB=4.5   WiredTiger cache.  The links export is a FETCH
+    #                           in refs.0 order over 5.2 M docs, and each row
+    #                           also resolves Refs against index/vstate/etc.:
+    #                           links took 514-521 s at 2.5 GB and 355 s at
+    #                           4.5 GB (row work 433 s -> 266 s), byte-identical.
+    #   MONGO_MEMORY_LIMIT=7g   container cap: cache + 2 concurrent index builds
+    #                           × 200 MB sorter + ~0.5 GB baseline ≈ 5.4 GB.
+    # Host budget: 7 GiB (mongod cap) + exporter peak 2.7 GiB (links ref cache
+    # on, run_exports.py) + the runner's own ~1.5 GiB stays under 16 GiB; the
+    # sampled host memory peak at 4.5 GB was 8.7 GiB.  Earlier releases ran
+    # 2.5 / 6g; set those to reproduce them.
+    command: ["mongod", "--quiet", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-4.5}"]
     deploy:
       resources:
         limits:
-          memory: ${MONGO_MEMORY_LIMIT:-6g}
+          memory: ${MONGO_MEMORY_LIMIT:-7g}
     healthcheck:
       test: ["CMD", "mongosh", "--eval", "db.runCommand({ ping: 1 })"]
       interval: 10s

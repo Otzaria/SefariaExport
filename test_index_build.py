@@ -237,7 +237,10 @@ class RealUpstreamCaptureTests(unittest.TestCase):
 @needs_pymongo
 class BatchedBuildTests(unittest.TestCase):
     def build(self, db, parallelism=3, env=None, indices=INDICES):
-        env = dict(env or {}, SEFARIA_INDEX_BUILD_PARALLELISM=str(parallelism))
+        # These tests are about the batching mechanics, on the full upstream
+        # set; the default `read` set has its own tests (ReadSetTests).
+        env = dict({"SEFARIA_INDEX_SET": "full"}, **(env or {}),
+                   SEFARIA_INDEX_BUILD_PARALLELISM=str(parallelism))
         return run_quietly(cci.ensure_and_verify_indexes, upstream_style(indices), db, env=env)
 
     def test_one_create_indexes_per_collection_in_upstream_order(self):
@@ -390,7 +393,7 @@ class BatchedBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "performance", "index_build.json")
             run_quietly(cci.ensure_and_verify_indexes, upstream_style(INDICES), FakeDB(),
-                        env={}, report_path=path)
+                        env={"SEFARIA_INDEX_SET": "full"}, report_path=path)
             with open(path, encoding="utf-8") as handle:
                 report = json.load(handle)
         self.assertEqual(set(report["build"]["collections"]), {"groups", "links", "place", "texts"})
@@ -488,6 +491,82 @@ class IndexSetTests(unittest.TestCase):
         built = [d["name"] for kind, name, docs in db.calls for d in docs if name == "links"]
         self.assertIn("refs.0_1", built)
         self.assertEqual(len(db.explains), 2)
+
+
+@needs_pymongo
+class ReadSetTests(unittest.TestCase):
+    """The default `read` set: upstream's specs for read collections only."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.specs = cci.capture_upstream_specs(upstream_style(INDICES))
+
+    def read_file(self, collections):
+        path = os.path.join(self.tmp.name, "read.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"collections": collections}, handle)
+        return path
+
+    def run_build(self, env, db=None):
+        db = db or FakeDB()
+        state = os.path.join(self.tmp.name, "state.json")
+        report, out = run_quietly(cci.ensure_and_verify_indexes, upstream_style(INDICES), db,
+                                  env=env, state_path=state)
+        with open(state, encoding="utf-8") as handle:
+            return db, report, json.load(handle), out
+
+    def test_read_is_the_default_and_keeps_every_spec_of_read_collections(self):
+        db, report, state, out = self.run_build(
+            {"SEFARIA_EXPORT_READ_COLLECTIONS_FILE": self.read_file(["links", "texts", "topics"])})
+        self.assertEqual(report["index_set"], "read")
+        built = {(name, d["name"]) for kind, name, docs in db.calls for d in docs}
+        expected = {(s.collection, cci.index_name(s)) for s in self.specs
+                    if s.collection in ("links", "texts")} | {("topics", "slug_1")}
+        self.assertEqual(built, expected)
+        self.assertEqual(state, {"schema": 1, "index_set": "read",
+                                 "unindexed_collections": ["groups", "place"]})
+        self.assertIn("no index on 2: groups, place", out)
+
+    def test_extras_are_not_duplicated_when_upstream_defines_them(self):
+        specs = self.specs + [cci.Spec("topics", (["slug"],), {})]
+        chosen, mode = run_quietly(cci.select_read_set, specs, self.read_file(["links", "topics"]))[0]
+        self.assertEqual(mode, "read")
+        self.assertEqual([cci.index_name(s) for s in chosen if s.collection == "topics"], ["slug_1"])
+
+    def test_any_doubt_falls_back_to_the_full_set(self):
+        cases = {
+            "missing": os.path.join(self.tmp.name, "absent.json"),
+            "empty": self.read_file([]),
+            "not names": self.read_file([1, 2]),
+            "no links": self.read_file(["texts"]),
+        }
+        for label, path in cases.items():
+            with self.subTest(label):
+                (chosen, mode), _ = run_quietly(cci.select_read_set, self.specs, path)
+                self.assertEqual((len(chosen), mode), (len(self.specs), "full"))
+
+    def test_full_mode_leaves_nothing_unindexed(self):
+        _, report, state, _ = self.run_build({"SEFARIA_INDEX_SET": "full"})
+        self.assertEqual(state["unindexed_collections"], [])
+        self.assertEqual(report["index_set"], "full")
+
+    def test_links_plan_failure_builds_the_full_set_and_clears_the_list(self):
+        db = FakeDB(plan=[{"stage": "SORT", "inputStage": {"stage": "COLLSCAN"}},
+                          {"stage": "FETCH", "inputStage": {"stage": "IXSCAN", "indexName": "refs.0_1"}}])
+        _, report, state, _ = self.run_build(
+            {"SEFARIA_EXPORT_READ_COLLECTIONS_FILE": self.read_file(["links"])}, db=db)
+        self.assertEqual(report["index_set"], "read→full")
+        self.assertEqual(state["unindexed_collections"], [])
+
+    def test_the_committed_read_set_is_well_formed(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            cci.READ_COLLECTIONS_FILE_DEFAULT)
+        with open(path, encoding="utf-8") as handle:
+            collections = json.load(handle)["collections"]
+        self.assertIn("links", collections)
+        self.assertEqual(collections, sorted(set(collections)))
+        self.assertNotIn("webpages", collections)
 
 
 if __name__ == "__main__":

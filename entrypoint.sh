@@ -88,6 +88,10 @@ run_step 10a_record_environment python3 ./record_environment.py || \
 run_step 12_restore_db_from_dump ./12_restore_db_from_dump.sh
 run_step 13_check_export_module ./13_check_export_module.sh
 run_step 14_run_exports ./14_run_exports.sh
+# The default index set leaves the collections the export never reads without
+# indexes (create_critical_indexes.py); prove the export still never queried
+# them before anything is hashed or packed.  Fatal by design.
+run_step 14a_verify_unread_collections python3 ./verify_unread_collections.py
 run_step 15_verify_exports ./15_verify_exports.sh
 run_step 15a_generate_manifest ./15a_generate_manifest.sh
 # Opt-in query profile (benchmark only): 12 enabled the profiler after the

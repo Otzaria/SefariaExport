@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "derived_from": "mongo_query_profile.py report, export benchmark run 47202654138 leg candidate-profiled (profiler level 2 from after the index build until before step 16; 192,513 profiled operations; Sefaria-Project e587236d761fa62855b7d85a5f30896469750fe2)",
+  "collections": [
+    "category",
+    "groups",
+    "index",
+    "lexicon",
+    "lexicon_entry",
+    "links",
+    "passage",
+    "place",
+    "sheets",
+    "term",
+    "texts",
+    "topics",
+    "vstate"
+  ]
+}
