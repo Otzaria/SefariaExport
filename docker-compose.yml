@@ -17,11 +17,34 @@ services:
     # `--quiet` suppresses nothing at severity W/E/F, and the release workflow
     # replays those separately after the run — this cuts duplication, not
     # diagnostics.
-    command: ["mongod", "--quiet", "--wiredTigerCacheSizeGB", "2.5"]
+    #
+    # Memory (issue #8, E04/E07): both numbers are compose variables so a
+    # benchmark can try others without editing this file.  They are set in the
+    # environment of `docker compose up` (interpolation), not in a service's
+    # `environment:`.  The defaults are the values every release so far ran with:
+    #   MONGO_WT_CACHE_GB=2.5   WiredTiger cache.
+    #   MONGO_MEMORY_LIMIT=6g   container cap: cache + concurrent index builds ×
+    #                           sorter budget (create_critical_indexes.py: 2 ×
+    #                           200 MB by default, SEFARIA_INDEX_BUILD_* knobs)
+    #                           + ~0.5 GB baseline ≈ 3.4 GB; measured mongod
+    #                           peak RSS during the batched build 0.66-1.2 GB
+    #                           (synthetic dump-sized DB, cache not yet full).
+    # The links export is a FETCH in refs.0 order over 5.2 M docs, i.e. random
+    # reads unless links + its refs.0 index fit in the cache.  Locally (mongod
+    # 6.0.20, synthetic links in an order unrelated to refs.0 — the worst case;
+    # the real dump order is unmeasured) draining the export cursor took
+    # 315-676 s at 2.5 GB (3 passes; cache full, ~1.26-1.28 M page reads each) and
+    # 85 s / 161 s at 4.5 GB (3.1 GB used, 29 k page reads in all; wall times
+    # are noisy: the host was shared with other heavy jobs).  Not made the
+    # default here: 4.5 GB needs a ~7g limit, and the exporter's own peak RSS
+    # on the runner is not yet measured.  Rules for any other pair: cache + parallelism ×
+    # sorter + ~0.5 GB under the limit; limit + exporter peak + ~1.5 GB for the
+    # runner's own processes under its 16 GiB.
+    command: ["mongod", "--quiet", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-2.5}"]
     deploy:
       resources:
         limits:
-          memory: 6g
+          memory: ${MONGO_MEMORY_LIMIT:-6g}
     healthcheck:
       test: ["CMD", "mongosh", "--eval", "db.runCommand({ ping: 1 })"]
       interval: 10s
@@ -49,6 +72,13 @@ services:
       - MONGO_DB_NAME=sefaria
       - SEFARIA_EXPORT_PATH=/app/exports
       - TS_STAMP=${TS_STAMP:-}
+      # Set by release.yml (issue #8, E01/E08): the exact upstream commit whose
+      # requirements the image baked, and the exporter/image identity that
+      # record_environment.py writes into output/provenance/.  Empty locally.
+      - SEFARIA_PROJECT_REF=${SEFARIA_PROJECT_REF:-}
+      - EXPORTER_COMMIT=${EXPORTER_COMMIT:-}
+      - EXPORTER_IMAGE_ID=${EXPORTER_IMAGE_ID:-}
+      - EXPORTER_IMAGE_DIGEST=${EXPORTER_IMAGE_DIGEST:-}
     volumes:
       - ./exports:/app/exports
       - ./output:/app/output

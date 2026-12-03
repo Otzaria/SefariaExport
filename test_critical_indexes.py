@@ -4,6 +4,7 @@ import io
 import unittest
 from unittest import mock
 
+import links_query
 from create_critical_indexes import ensure_and_verify_indexes, verify_links_query_plan
 
 
@@ -23,8 +24,12 @@ class LinksQueryPlanTests(unittest.TestCase):
         db = mock.Mock()
         db.command.return_value = explained(indexed_plan())
         result = verify_links_query_plan(db)
-        db.command.assert_called_once_with({
-            "explain": {"find": "links", "filter": {}, "sort": {"refs.0": 1}},
+        # The exporter's own cursor shape (links_query.py), projection included.
+        db.command.assert_called_once_with(links_query.explain_command())
+        self.assertEqual(db.command.call_args.args[0], {
+            "explain": {"find": "links", "filter": {},
+                        "projection": {"_id": 1, "refs": 1, "type": 1, "charLevelData": 1},
+                        "sort": {"refs.0": 1}},
             "verbosity": "queryPlanner",
             "maxTimeMS": 10000,
         })

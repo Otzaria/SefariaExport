@@ -7,12 +7,17 @@ Each leg directory holds what export-benchmark.yml collected on its runner:
                      (dump generation seen before and after the run,
                      Sefaria-Project SHA, exporter SHA, leg name)
   tree.sha256        `sha256sum` of every file under exports/ (relative paths)
+  tree.normalized.sha256  the same with merged.json `versions` order normalised
+                     (tools/benchmark/normalized_hashes.py)
   archive.sha256     the same, for the files extracted back out of the archive
   archive_bytes      total size of the archive (all parts)
   stages.json        per-stage wall seconds (tools/benchmark/stage_times.py)
 
-The verdict is strict: any file that exists on one side only, or whose bytes
-differ, fails the comparison — except under textimages/ and
+The verdict is strict.  All candidate legs (same commit, different knobs and
+runners) must be byte-identical to each other — that is the determinism check.
+Against the baseline, any file that exists on one side only, or differs after
+normalising merged.json's `versions` order (random upstream, fixed by the
+candidate), fails the comparison — except under textimages/ and
 metadata/textimages_report.json, which are fetched live from Sefaria's image
 host and are reported separately (they can legitimately change between two
 fetches minutes apart).  Each leg's archive must also extract to exactly its
@@ -55,6 +60,17 @@ def diff_trees(a: dict, b: dict) -> dict:
         "only_candidate": split(only_b),
         "changed": split(changed),
     }
+
+
+def list_differences(d: dict, limit: int = 50) -> list[str]:
+    out = []
+    for label, (strict, _soft) in d.items():
+        for name in strict[:limit]:
+            out.append(f"- {label}: `{name}`")
+        if len(strict) > limit:
+            out.append(f"- {label}: … and {len(strict) - limit} more")
+    out.append("")
+    return out
 
 
 def fmt_seconds(value) -> str:
@@ -109,21 +125,32 @@ def main(argv=None) -> int:
                      f"{len(archives[leg])} files, exports tree has {len(trees[leg])}"
                      + ("" if ok else f" — {problems} mismatching paths"))
 
-    lines += ["", "## Output equality vs baseline", ""]
-    for leg in args.candidates:
-        d = diff_trees(trees[args.baseline], trees[leg])
+    lines += ["", "## Determinism: every candidate leg byte-identical", ""]
+    first = args.candidates[0]
+    for leg in args.candidates[1:]:
+        d = diff_trees(trees[first], trees[leg])
         hard = sum(len(x[0]) for x in d.values())
         live = sum(len(x[1]) for x in d.values())
         failed |= hard > 0
-        lines.append(f"### {identity[leg].get('leg')}: "
+        lines.append(f"### {identity[leg].get('leg')} vs {identity[first].get('leg')}: "
                      + ("✅ byte-identical" if hard == 0 else f"❌ {hard} differing paths")
                      + (f" (live textimages differences: {live})" if live else ""))
-        for label, (strict, soft) in d.items():
-            for name in strict[:50]:
-                lines.append(f"- {label}: `{name}`")
-            if len(strict) > 50:
-                lines.append(f"- {label}: … and {len(strict) - 50} more")
-        lines.append("")
+        lines += list_differences(d)
+
+    lines += ["", "## Output equality vs baseline (merged.json `versions` order normalised)", ""]
+    normalized = {leg: load_hashes(leg / "tree.normalized.sha256") for leg in legs}
+    for leg in args.candidates:
+        d = diff_trees(normalized[args.baseline], normalized[leg])
+        raw = diff_trees(trees[args.baseline], trees[leg])
+        hard = sum(len(x[0]) for x in d.values())
+        live = sum(len(x[1]) for x in d.values())
+        reordered = sum(len(x[0]) for x in raw.values()) - hard
+        failed |= hard > 0
+        lines.append(f"### {identity[leg].get('leg')}: "
+                     + ("✅ identical" if hard == 0 else f"❌ {hard} differing paths")
+                     + f" — {reordered} merged.json differ only in `versions` order"
+                     + (f" (live textimages differences: {live})" if live else ""))
+        lines += list_differences(d)
 
     lines += ["## Archive size", "", "| leg | bytes | Δ vs baseline |", "|---|---:|---:|"]
     base_size = sizes[args.baseline]

@@ -32,7 +32,7 @@ on:
         required: false
         default: ''
       candidate_env:
-        description: Extra KEY=VALUE pairs (space separated) for an additional candidate leg
+        description: 'Extra candidate legs: KEY=VALUE pairs separated by spaces, one leg per ";"-separated group'
         required: false
         default: ''
 
@@ -61,7 +61,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASELINE_REF: ${{ inputs.baseline_ref || 'master' }}
           CANDIDATE_REF: ${{ inputs.candidate_ref || github.sha }}
-          CANDIDATE_ENV: ${{ inputs.candidate_env }}
+          # On a push the extra leg measures the links-export tuning knobs that
+          # stay off by default until a runner shows their gain and RSS.
+          CANDIDATE_ENV: ${{ github.event_name == 'push' && 'SEFARIA_LINKS_REF_CACHE=4000000 SEFARIA_LINKS_PREFETCH_DOCS=100000;SEFARIA_ZSTD_LEVEL=16;MONGO_WT_CACHE_GB=4.5 MONGO_MEMORY_LIMIT=7g' || inputs.candidate_env }}
         shell: bash
         run: |
           set -euo pipefail
@@ -82,7 +84,8 @@ jobs:
               {leg:"candidate", sha:$c, env:""},
               {leg:"candidate-profiled", sha:$c,
                env:"SEFARIA_MONGO_PROFILE=1 SEFARIA_EXPORT_PROFILE=links"} ]
-            + (if $extra == "" then [] else [{leg:"candidate-extra", sha:$c, env:$extra}] end)')"
+            + ($extra | split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
+               | to_entries | map({leg:("candidate-extra-" + (.key + 1 | tostring)), sha:$c, env:.value}))')"
           {
             echo "baseline_sha=$baseline_sha"
             echo "candidate_sha=$candidate_sha"
@@ -129,11 +132,12 @@ jobs:
         run: |
           set -euo pipefail
           # A commit that bakes Sefaria's dependencies into the image ships
-          # its own preparation script; the baseline commit has none.
-          if [ -x ./prepare_build_context.sh ]; then
-            ./prepare_build_context.sh
+          # its own preparation script (issue #8, E08); the baseline commit
+          # has none and installs them at runtime, as master always did.
+          if [ -f ./resolve_sefaria_project_ref.sh ]; then
+            bash ./resolve_sefaria_project_ref.sh "$SEFARIA_PROJECT_REF"
           else
-            echo "no prepare_build_context.sh in this commit"
+            echo "no resolve_sefaria_project_ref.sh in this commit"
           fi
 
       - name: Set up Docker Buildx
@@ -181,7 +185,14 @@ jobs:
         working-directory: leg
         env:
           TS_STAMP: bench-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.leg }}
-        run: docker compose -f docker-compose.yml -f bench.override.yml up --abort-on-container-exit --exit-code-from exporter --no-attach mongodb
+          LEG_ENV: ${{ matrix.env }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The leg's pairs also reach docker-compose.yml's own interpolation
+          # (e.g. MONGO_WT_CACHE_GB / MONGO_MEMORY_LIMIT for the mongod service).
+          for pair in $LEG_ENV; do export "$pair"; done
+          docker compose -f docker-compose.yml -f bench.override.yml up --abort-on-container-exit --exit-code-from exporter --no-attach mongodb
 
       - name: Collect timestamped exporter log
         if: always()
@@ -207,15 +218,18 @@ jobs:
           set -euo pipefail
           sudo chown -R "$(id -u):$(id -g)" leg/exports leg/output
           ( cd leg/exports && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum ) > result/tree.sha256
+          python3 bench/tools/benchmark/normalized_hashes.py leg/exports > result/tree.normalized.sha256
           shopt -s nullglob
           parts=(leg/output/sefaria-exports-*.tar.zst.part-*)
           [[ ${#parts[@]} -gt 0 ]] || parts=(leg/output/sefaria-exports-*.tar.zst)
           [[ ${#parts[@]} -gt 0 ]]
           cat "${parts[@]}" | wc -c | tr -d ' ' > result/archive_bytes
-          cat "${parts[@]}" | zstd -t --long=27 -q
+          # Decoded exactly as every consumer does: no --long / --memory, so a
+          # window above zstd's default 2^27 decode limit fails here too.
+          cat "${parts[@]}" | zstd -t -q
           mkdir extracted
           SECONDS=0
-          cat "${parts[@]}" | zstd -d --long=27 -q -c | tar -xf - -C extracted
+          cat "${parts[@]}" | zstd -d -q -c | tar -xf - -C extracted
           echo "decompress+extract: ${SECONDS}s" | tee result/decompress.txt
           ( cd extracted && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum ) > result/archive.sha256
           generation_end="$(curl -fsSI https://storage.googleapis.com/sefaria-mongo-backup/dump_small.tar.gz \
@@ -266,9 +280,15 @@ jobs:
           set -euo pipefail
           ls legs
           candidates=()
-          for leg in candidate candidate-extra candidate-profiled; do
-            [ -f "legs/bench-$leg/identity.json" ] && candidates+=("legs/bench-$leg")
+          for dir in legs/bench-candidate legs/bench-candidate-extra-* legs/bench-candidate-profiled; do
+            if [ -f "$dir/identity.json" ]; then
+              candidates+=("$dir")
+            else
+              echo "::warning::$dir produced no measurements (leg failed?)"
+            fi
           done
+          [ -f legs/bench-baseline/identity.json ]
+          [ ${#candidates[@]} -gt 0 ]
           python3 tools/benchmark/compare_runs.py legs/bench-baseline "${candidates[@]}" \
             --summary summary.md
           cat summary.md >> "$GITHUB_STEP_SUMMARY"

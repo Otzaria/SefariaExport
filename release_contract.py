@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -34,35 +35,106 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def combined_descriptor(paths: Iterable[Path]) -> dict:
+class ReadOnce:
+    """Facts about file bytes measured once within a single command.
+
+    `build` read every archive part three times and `validate --asset-dir`
+    twice.  Measured locally on a 1,003,596,125-byte single-part archive:
+    build 4.2-4.5 s -> 1.0-1.3 s, validate 2.5 s -> 1.0 s.  Within one command
+    each file is now read once and the digests computed from that read serve
+    every later check of the same command.  A record never outlives the
+    command, so no digest is ever reused across commands; every regular-file
+    and symlink check still runs at each use.  Keys are absolute paths, so a
+    different path is always read rather than assumed equal.
+    """
+
+    def __init__(self) -> None:
+        self.files: dict[str, dict] = {}
+        self.contents: dict[str, bytes] = {}
+        self.archives: dict[tuple[str, ...], dict] = {}
+
+    @staticmethod
+    def key(path: Path) -> str:
+        return os.path.abspath(path)
+
+
+def combined_descriptor(paths: Iterable[Path], reads: ReadOnce | None = None) -> dict:
     parts = sorted(paths, key=lambda path: os.fsencode(path.name))
     if not parts:
         raise ContractError("archive.parts must be non-empty")
     if len({path.name for path in parts}) != len(parts):
         raise ContractError("archive part names must be unique")
 
-    combined = hashlib.sha256()
+    combined = _combined_hasher(len(parts))
     descriptors = []
     total_size = 0
     for path in parts:
         if not path.is_file() or path.is_symlink():
             raise ContractError(f"archive part is not a regular file: {path}")
-        part_hash = hashlib.sha256()
-        size = 0
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                combined.update(chunk)
-                part_hash.update(chunk)
-                size += len(chunk)
-        descriptors.append({"name": path.name, "size": size, "sha256": part_hash.hexdigest()})
+        size, part_sha256, stat_size = _stream_part(path, combined)
+        descriptors.append({"name": path.name, "size": size, "sha256": part_sha256})
         total_size += size
-    return {"sha256": combined.hexdigest(), "size": total_size, "parts": descriptors}
+        if reads is not None:
+            reads.files[ReadOnce.key(path)] = {"name": path.name, "size": stat_size, "sha256": part_sha256}
+    result = {"sha256": _combined_hexdigest(combined, descriptors), "size": total_size, "parts": descriptors}
+    if reads is not None:
+        reads.archives[tuple(ReadOnce.key(path) for path in parts)] = result
+    return result
 
 
-def file_descriptor(path: Path) -> dict:
+def _combined_hasher(part_count: int):
+    # A single-part archive's stream IS that part, so its combined SHA-256 is
+    # the part's own digest: hashing the same bytes twice would only cost time.
+    # The weekly archive is one unsplit part (1,003,596,125 bytes on
+    # 2026-12-03; 18_split_archive.sh splits only above 1.9 GB).
+    return hashlib.sha256() if part_count > 1 else None
+
+
+def _combined_hexdigest(combined, descriptors: list[dict]) -> str:
+    return combined.hexdigest() if combined is not None else descriptors[0]["sha256"]
+
+
+def _stream_part(path: Path, combined) -> tuple[int, str, int]:
+    """One read of an archive part: (bytes read, its sha256, its stat size)."""
+    part_hash = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        stat_size = os.fstat(handle.fileno()).st_size
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if combined is not None:
+                combined.update(chunk)
+            part_hash.update(chunk)
+            size += len(chunk)
+    return size, part_hash.hexdigest(), stat_size
+
+
+def file_descriptor(path: Path, reads: ReadOnce | None = None) -> dict:
     if not path.is_file() or path.is_symlink():
         raise ContractError(f"required release file is not a regular file: {path}")
-    return {"name": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)}
+    if reads is None:
+        return {"name": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)}
+    key = ReadOnce.key(path)
+    if key not in reads.files:
+        if key in reads.contents:
+            data = reads.contents[key]
+            reads.files[key] = {"name": path.name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        else:
+            reads.files[key] = {"name": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)}
+    return dict(reads.files[key])
+
+
+def read_bytes_once(path: Path, reads: ReadOnce | None = None) -> bytes:
+    key = ReadOnce.key(path)
+    if reads is not None and key in reads.contents:
+        return reads.contents[key]
+    try:
+        with path.open("rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise ContractError(f"cannot read JSON {path}: {exc}") from exc
+    if reads is not None:
+        reads.contents[key] = data
+    return data
 
 
 def canonical_bytes(value: object) -> bytes:
@@ -75,7 +147,7 @@ def canonical_bytes(value: object) -> bytes:
     ).encode("utf-8")
 
 
-def read_json(path: Path) -> object:
+def _reject_duplicate_hook(path: Path):
     def reject_duplicate(pairs: list[tuple[str, object]]) -> dict:
         out = {}
         for key, value in pairs:
@@ -84,11 +156,29 @@ def read_json(path: Path) -> object:
             out[key] = value
         return out
 
+    return reject_duplicate
+
+
+def read_json(path: Path) -> object:
     try:
         with path.open(encoding="utf-8") as handle:
-            return json.load(handle, object_pairs_hook=reject_duplicate)
+            return json.load(handle, object_pairs_hook=_reject_duplicate_hook(path))
     except (OSError, json.JSONDecodeError) as exc:
         raise ContractError(f"cannot read JSON {path}: {exc}") from exc
+
+
+def parse_json_bytes(data: bytes, path: Path) -> object:
+    """read_json() over bytes already read: the same text decoding (UTF-8,
+    universal newlines), duplicate-key rejection and error messages."""
+    try:
+        with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as handle:
+            return json.load(handle, object_pairs_hook=_reject_duplicate_hook(path))
+    except json.JSONDecodeError as exc:
+        raise ContractError(f"cannot read JSON {path}: {exc}") from exc
+
+
+def read_json_once(path: Path, reads: ReadOnce | None = None) -> object:
+    return parse_json_bytes(read_bytes_once(path, reads), path)
 
 
 def require_sha(value: object, field: str) -> str:
@@ -103,7 +193,11 @@ def require_int(value: object, field: str) -> int:
     return value
 
 
-def validate_metadata(metadata: object, asset_dir: Path | None = None) -> dict:
+def validate_metadata(
+    metadata: object,
+    asset_dir: Path | None = None,
+    reads: ReadOnce | None = None,
+) -> dict:
     if not isinstance(metadata, dict):
         raise ContractError("metadata root must be an object")
     required = {
@@ -163,19 +257,26 @@ def validate_metadata(metadata: object, asset_dir: Path | None = None) -> dict:
         expected_names.extend(metadata[field]["name"] for field in ("manifest", "titles", "changelog"))
         if len(expected_names) != len(set(expected_names)):
             raise ContractError("release asset names must be unique")
-        for descriptor in parts:
-            validate_local_descriptor(asset_dir, descriptor)
+        reads = ReadOnce() if reads is None else reads
+        computed_archive = validate_local_parts(asset_dir, parts, reads)
         for field in ("manifest", "titles", "changelog"):
             descriptor = metadata[field]
+            local = asset_dir / descriptor["name"]
+            if field == "changelog" and local.is_file() and not local.is_symlink():
+                # The changelog is small and its JSON is checked below: read it
+                # whole once so its descriptor and payload are the same bytes.
+                read_bytes_once(local, reads)
             validate_local_descriptor(
                 asset_dir,
                 {key: descriptor[key] for key in ("name", "size", "sha256")},
+                reads,
             )
-        computed_archive = combined_descriptor(asset_dir / part["name"] for part in parts)
+        if computed_archive is None:
+            computed_archive = combined_descriptor(asset_dir / part["name"] for part in parts)
         if computed_archive != archive:
             raise ContractError("local archive bytes do not match the combined descriptor")
 
-        changelog_payload = read_json(asset_dir / changelog["name"])
+        changelog_payload = read_json_once(asset_dir / changelog["name"], reads)
         if not isinstance(changelog_payload, dict):
             raise ContractError("changelog JSON must be an object")
         if changelog_payload.get("old_tag") != expected_old or changelog_payload.get("new_tag") != tag:
@@ -195,19 +296,55 @@ def validate_descriptor(descriptor: object, field: str) -> None:
     require_sha(descriptor["sha256"], f"{field}.sha256")
 
 
-def validate_local_descriptor(directory: Path, descriptor: dict) -> None:
+def validate_local_descriptor(directory: Path, descriptor: dict, reads: ReadOnce | None = None) -> None:
     path = directory / descriptor["name"]
-    actual = file_descriptor(path)
+    actual = file_descriptor(path, reads)
     if actual != descriptor:
         raise ContractError(f"asset differs from descriptor: {path}")
 
 
+def validate_local_parts(directory: Path, parts: list[dict], reads: ReadOnce) -> dict | None:
+    """Check every part against its descriptor, in order, reading each once.
+
+    Returns the combined descriptor of those same bytes (what
+    combined_descriptor() would compute), or None in the one case it cannot be
+    derived from this pass: some, but not all, parts were already measured
+    under these exact paths, and the caller then re-reads the whole stream.
+    """
+    paths = [directory / part["name"] for part in parts]
+    keys = tuple(ReadOnce.key(path) for path in paths)
+    if keys in reads.archives:
+        for descriptor in parts:
+            validate_local_descriptor(directory, descriptor, reads)
+        return reads.archives[keys]
+    if any(key in reads.files for key in keys):
+        for descriptor in parts:
+            validate_local_descriptor(directory, descriptor, reads)
+        return None
+    combined = _combined_hasher(len(parts))
+    streamed = []
+    total_size = 0
+    for descriptor, path, key in zip(parts, paths, keys):
+        if not path.is_file() or path.is_symlink():
+            raise ContractError(f"required release file is not a regular file: {path}")
+        size, part_sha256, stat_size = _stream_part(path, combined)
+        reads.files[key] = {"name": path.name, "size": stat_size, "sha256": part_sha256}
+        if reads.files[key] != descriptor:
+            raise ContractError(f"asset differs from descriptor: {path}")
+        streamed.append({"name": path.name, "size": size, "sha256": part_sha256})
+        total_size += size
+    computed = {"sha256": _combined_hexdigest(combined, streamed), "size": total_size, "parts": streamed}
+    reads.archives[keys] = computed
+    return computed
+
+
 def build(args: argparse.Namespace) -> int:
-    archive = combined_descriptor(Path(path) for path in args.archive_part)
+    reads = ReadOnce()
+    archive = combined_descriptor((Path(path) for path in args.archive_part), reads)
     manifest = Path(args.manifest)
     titles = Path(args.titles)
     changelog_path = Path(args.changelog)
-    changelog_payload = read_json(changelog_path)
+    changelog_payload = read_json_once(changelog_path, reads)
     if not isinstance(changelog_payload, dict):
         raise ContractError("changelog JSON must be an object")
 
@@ -228,15 +365,15 @@ def build(args: argparse.Namespace) -> int:
         "source_commit": args.source_commit,
         "previous": previous,
         "archive": archive,
-        "manifest": file_descriptor(manifest),
-        "titles": file_descriptor(titles),
+        "manifest": file_descriptor(manifest, reads),
+        "titles": file_descriptor(titles, reads),
         "changelog": {
-            **file_descriptor(changelog_path),
+            **file_descriptor(changelog_path, reads),
             "old_tag": expected_old,
             "new_tag": args.tag,
         },
     }
-    validate_metadata(metadata, asset_dir=manifest.parent)
+    validate_metadata(metadata, asset_dir=manifest.parent, reads=reads)
     Path(args.output).write_bytes(canonical_bytes(metadata))
     print(hashlib.sha256(canonical_bytes(metadata)).hexdigest())
     return 0
@@ -244,11 +381,14 @@ def build(args: argparse.Namespace) -> int:
 
 def validate(args: argparse.Namespace) -> int:
     path = Path(args.metadata)
-    metadata = read_json(path)
+    # One read: the parsed metadata, the canonical-bytes check and the printed
+    # digest all describe the same snapshot of the file.
+    data = read_bytes_once(path)
+    metadata = parse_json_bytes(data, path)
     validate_metadata(metadata, Path(args.asset_dir) if args.asset_dir else None)
-    if path.read_bytes() != canonical_bytes(metadata):
+    if data != canonical_bytes(metadata):
         raise ContractError("release_metadata.json is not canonical")
-    print(hashlib.sha256(path.read_bytes()).hexdigest())
+    print(hashlib.sha256(data).hexdigest())
     return 0
 
 

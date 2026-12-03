@@ -27,6 +27,9 @@ on:
 
 permissions:
   contents: write
+  # Read-only, for the job's own step timings in the performance summary at
+  # the end (GET .../actions/runs/{id}/attempts/{n}/jobs).  Nothing else.
+  actions: read
 
 concurrency:
   group: sefaria-export-release
@@ -37,6 +40,17 @@ concurrency:
 
 env:
   TZ_NAME: ${{ inputs.timezone || 'Asia/Jerusalem' }}
+  # Disk policy (E10).  Run 33987734987 measured the job's own footprint at
+  # ~13 GiB (29G used after cleanup -> 42G peak: dump restore, 4.4G of exports,
+  # the 510M archive and the image).  Since then the exports grew to 4.8 GiB,
+  # the archive to ~1.0 GB, the image gained Sefaria's venv, and the read-back
+  # verification downloads the archive once more; ~16 GiB is a deliberately
+  # high estimate (unmeasured — the performance report below now records the
+  # real peak every week).  Cleanup is skipped at >= 2.5x that, and the job
+  # refuses to start the expensive part below 1.5x.  Run 47136540548 started
+  # with 87 GiB free and still spent 1:43 in a cleanup it did not need.
+  DISK_SKIP_CLEANUP_GIB: '40'
+  DISK_HARD_MIN_GIB: '24'
 
 jobs:
   export_release:
@@ -44,7 +58,24 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Measure free disk space before any cleanup
+        id: disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          avail_gib=$(( $(df --output=avail -k / | tail -n 1 | tr -d ' ') / 1024 / 1024 ))
+          echo "avail_gib=$avail_gib" >> "$GITHUB_OUTPUT"
+          if (( avail_gib >= DISK_SKIP_CLEANUP_GIB )); then
+            echo "needs_cleanup=false" >> "$GITHUB_OUTPUT"
+            echo "✅ ${avail_gib} GiB free on / (>= ${DISK_SKIP_CLEANUP_GIB} GiB): skipping the runner cleanup."
+          else
+            echo "needs_cleanup=true" >> "$GITHUB_OUTPUT"
+            echo "⚠️  only ${avail_gib} GiB free on / (< ${DISK_SKIP_CLEANUP_GIB} GiB): freeing runner disk space first."
+          fi
+
       - name: Free disk space on runner
+        if: steps.disk.outputs.needs_cleanup == 'true'
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # v1.3.1
         with:
           tool-cache: true
@@ -64,6 +95,19 @@ jobs:
           large-packages: false
           docker-images: false
           swap-storage: true
+
+      # Fail here, in seconds, rather than 30 minutes into the export with a
+      # half-written dump or archive.
+      - name: Require the minimum free disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          avail_gib=$(( $(df --output=avail -k / | tail -n 1 | tr -d ' ') / 1024 / 1024 ))
+          if (( avail_gib < DISK_HARD_MIN_GIB )); then
+            echo "::error::only ${avail_gib} GiB free on / after cleanup; this job needs at least ${DISK_HARD_MIN_GIB} GiB (dump + MongoDB + image + exports + archive + verification download)."
+            exit 1
+          fi
+          echo "✅ ${avail_gib} GiB free on / (minimum ${DISK_HARD_MIN_GIB} GiB)."
 
       - name: Checkout exact exporter commit
         uses: actions/checkout@v5
@@ -94,36 +138,19 @@ jobs:
           [[ "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]+-[0-9]+$ ]]
           echo "tag=$stamp" >> "$GITHUB_OUTPUT"
 
+      # The publish-side steps from here on run from publish_release.sh, the
+      # one copy publish-recovery.yml also runs (E15); each subcommand is the
+      # block that used to be inline here, unchanged in commands and order.
+      # This one writes previous-resolution.json and the head's verified
+      # previous-release/release_metadata.json, which 22_generate_changelog.sh
+      # reads.
       - name: Resolve the exact previous immutable release
         id: previous
         env:
           GH_TOKEN: ${{ github.token }}
           ALLOW_INITIAL: ${{ inputs.allow_initial_baseline }}
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 resolve_release_chain_head.py \
-            --repo "$GITHUB_REPOSITORY" \
-            --output previous-resolution.json \
-            --allow-initial-baseline "$ALLOW_INITIAL"
-          is_initial="$(jq -r '.is_initial' previous-resolution.json)"
-          [[ "$is_initial" == true || "$is_initial" == false ]]
-          echo "is_initial=$is_initial" >> "$GITHUB_OUTPUT"
-          if [[ "$(jq -r '.has_immutable_chain' previous-resolution.json)" != true ]]; then
-            [[ "$is_initial" == true ]]
-            echo "tag=" >> "$GITHUB_OUTPUT"
-            echo "metadata_sha256=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          [[ "$is_initial" == false ]]
-          previous_tag="$(jq -r '.tag' previous-resolution.json)"
-          expected_metadata_sha="$(jq -r '.metadata_sha256' previous-resolution.json)"
-          mkdir previous-release
-          gh release download "$previous_tag" --pattern release_metadata.json --dir previous-release
-          metadata_sha="$(python3 release_contract.py validate --metadata previous-release/release_metadata.json)"
-          [[ "$metadata_sha" == "$expected_metadata_sha" ]]
-          echo "tag=$previous_tag" >> "$GITHUB_OUTPUT"
-          echo "metadata_sha256=$metadata_sha" >> "$GITHUB_OUTPUT"
+        run: bash ./publish_release.sh resolve-previous
 
       # Third-party actions are pinned to a full commit SHA, never to a
       # floating tag: this job holds `contents: write` and a token that
@@ -135,7 +162,17 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e  # v4.3.0
 
+      # Resolved once, here, and then fixed for the whole run (E08): the image
+      # bakes this commit's requirements.txt into its venv, and the container
+      # checks out exactly this commit (from SEFARIA_PROJECT_REF, or the copy
+      # baked into the image), failing if it lands anywhere else.
+      - name: Resolve the Sefaria-Project commit to build and export
+        id: sefaria
+        shell: bash
+        run: bash ./resolve_sefaria_project_ref.sh
+
       - name: Build the exporter image with a shared layer cache
+        id: build
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
         with:
           context: .
@@ -147,13 +184,62 @@ jobs:
           # Without a cache every weekly rebuilds the whole image from scratch,
           # so one hiccup on any package host costs the entire cycle.  A failure
           # of the cache service itself must never do that, hence ignore-error.
+          #
+          # Misses were measured, not guessed (E09): 6 of the 14 weeklies from
+          # 2026-10-09 to 2026-12-03 had 0 CACHED layers, each after
+          # `ubuntu:24.04` had been republished, while the cache manifest
+          # import itself succeeded every time.  The Dockerfile now pins the
+          # base by digest.  Default scope on purpose: docker-build.yml reads
+          # the same entries.
           cache-from: type=gha
           cache-to: type=gha,mode=max,ignore-error=true
+
+      # Identity of what was just built, for output/provenance (E01), and the
+      # build's CACHED/total step counts, so cache hits can be tracked week
+      # over week.  Diagnostics only: it can never fail the job.
+      - name: Record the build inputs
+        continue-on-error: true
+        env:
+          SEFARIA_REF: ${{ steps.sefaria.outputs.ref }}
+          REQUIREMENTS_SHA256: ${{ steps.sefaria.outputs.requirements_sha256 }}
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          BUILD_METADATA: ${{ steps.build.outputs.metadata }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p output/provenance output/performance
+          base_image="$(sed -n 's/^ARG BASE_IMAGE=//p' Dockerfile | head -n 1)"
+          build_ref="$(jq -r '."buildx.build.ref" // empty' <<<"$BUILD_METADATA" 2>/dev/null || true)"
+          jq -n \
+            --arg exporter_commit "$GITHUB_SHA" \
+            --arg sefaria_project_ref "$SEFARIA_REF" \
+            --arg requirements_sha256 "$REQUIREMENTS_SHA256" \
+            --arg image_id "$IMAGE_ID" \
+            --arg image_digest "$IMAGE_DIGEST" \
+            --arg base_image "$base_image" \
+            --arg buildx_ref "$build_ref" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            '$ARGS.named' > output/provenance/build_inputs.json
+          cat output/provenance/build_inputs.json
+          if [ -n "$build_ref" ]; then
+            docker buildx history inspect "${build_ref##*/}" --format json \
+              > output/performance/image_build.json 2>/dev/null \
+              || rm -f output/performance/image_build.json
+          fi
+          exit 0
 
       - name: Run export pipeline via Docker Compose
         id: export
         env:
           TS_STAMP: ${{ steps.release.outputs.tag }}
+          # Forwarded by docker-compose.yml's exporter environment.  The image
+          # also carries the same ref, so the checkout is pinned either way.
+          SEFARIA_PROJECT_REF: ${{ steps.sefaria.outputs.ref }}
+          EXPORTER_COMMIT: ${{ github.sha }}
+          EXPORTER_IMAGE_ID: ${{ steps.build.outputs.imageid }}
+          EXPORTER_IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         # `--no-attach mongodb` keeps mongod's stdout out of the job log.  In
         # run 33987734987 that stream was 6,294 lines and 2.51 MB — 54% of all
         # the bytes in a 4.4 MB log — and 2,208 of those lines were emitted
@@ -215,6 +301,7 @@ jobs:
         run: docker compose down --volumes --remove-orphans
 
       - name: Collect required release inputs
+        id: collect
         shell: bash
         run: |
           set -euo pipefail
@@ -232,46 +319,27 @@ jobs:
         run: bash ./19_ensure_gh_cli.sh
 
       - name: Generate full machine changelog and filtered forum copy
+        id: changelog
         env:
           GH_TOKEN: ${{ github.token }}
           TS_STAMP: ${{ steps.release.outputs.tag }}
           PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
-        run: |
-          python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata
-          bash ./22_generate_changelog.sh
+        # requests/beautifulsoup4/pyluach/tzdata were installed into this
+        # runner's python3 by "Validate release tooling"; a second pip run here
+        # only re-resolved the same four packages.
+        run: bash ./22_generate_changelog.sh
 
       - name: Build canonical release metadata
         id: metadata
         env:
           TAG: ${{ steps.release.outputs.tag }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SOURCE_COMMIT: ${{ github.sha }}
           PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
           PREVIOUS_METADATA_SHA256: ${{ steps.previous.outputs.metadata_sha256 }}
         shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          parts=(sefaria-exports-*.tar.zst.part-*)
-          if [[ ${#parts[@]} -eq 0 ]]; then
-            parts=(sefaria-exports-*.tar.zst)
-          fi
-          [[ ${#parts[@]} -gt 0 ]]
-          args=()
-          for part in "${parts[@]}"; do args+=(--archive-part "$part"); done
-          if [[ -n "$PREVIOUS_TAG" ]]; then
-            args+=(--previous-tag "$PREVIOUS_TAG" --previous-metadata-sha256 "$PREVIOUS_METADATA_SHA256")
-          fi
-          metadata_sha="$(python3 release_contract.py build \
-            --tag "$TAG" \
-            --run-id "$GITHUB_RUN_ID" \
-            --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --source-commit "$GITHUB_SHA" \
-            "${args[@]}" \
-            --manifest manifest.txt \
-            --titles titles.json \
-            --changelog changelog_diff.json \
-            --output release_metadata.json)"
-          echo "sha256=$metadata_sha" >> "$GITHUB_OUTPUT"
-          echo "archive_sha256=$(jq -r '.archive.sha256' release_metadata.json)" >> "$GITHUB_OUTPUT"
+        run: bash ./publish_release.sh metadata
 
       - name: Build immutable downstream intent
         if: steps.previous.outputs.is_initial == 'false'
@@ -279,93 +347,50 @@ jobs:
         env:
           SOURCE_REPO: ${{ github.repository }}
         shell: bash
-        run: |
-          set -euo pipefail
-          asset_name="$(python3 downstream_intent.py build \
-            --source-repo "$SOURCE_REPO" \
-            --metadata release_metadata.json \
-            --output-dir .)"
-          [[ "$asset_name" =~ ^downstream-intent-[0-9a-f]{64}\.json$ ]]
-          test -s "$asset_name"
-          echo "asset_name=$asset_name" >> "$GITHUB_OUTPUT"
+        run: bash ./publish_release.sh intent
 
+      # Bounded (E15).  The upload normally takes ~39 s (run 47136540548); the
+      # slowest on record is this step at 59:10 (run 35268246765, cause not in
+      # its log), so the bound sits above that and does not cut off an upload
+      # as slow as the slowest one seen.  It only stops a hung transfer from
+      # holding the job to its 360-minute limit.  A timeout is a failure like any other: no retry here, the
+      # checkpoint below is saved, and publish-recovery.yml reads the draft's
+      # real state before it writes anything.
       - name: Create draft and upload immutable assets
+        id: upload
+        timeout-minutes: 75
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
           INTENT_ASSET: ${{ steps.downstream_intent.outputs.asset_name }}
         shell: bash
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists; immutable releases are never overwritten." >&2
-            exit 1
-          fi
-          gh release create "$TAG" \
-            --draft \
-            --target "$GITHUB_SHA" \
-            --title "Sefaria Export $TAG" \
-            --notes-file RELEASE_NOTES.md
-          mapfile -t archive_names < <(jq -r '.archive.parts[].name' release_metadata.json)
-          intent_assets=()
-          if [[ -n "$INTENT_ASSET" ]]; then
-            [[ "$INTENT_ASSET" =~ ^downstream-intent-[0-9a-f]{64}\.json$ ]]
-            test -s "$INTENT_ASSET"
-            intent_assets+=("$INTENT_ASSET")
-          fi
-          gh release upload "$TAG" \
-            "${archive_names[@]}" \
-            manifest.txt titles.json changelog_diff.json release_metadata.json \
-            CHANGELOG.md forum_changelog_diff.json "${intent_assets[@]}"
+        run: bash ./publish_release.sh upload
 
+      # ~22 s normally (run 47136540548); the bounds here and on publish are
+      # generous upper limits, not measurements.
       - name: Download and verify every uploaded asset
+        id: verify
+        timeout-minutes: 45
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
           EXPECTED_METADATA_SHA: ${{ steps.metadata.outputs.sha256 }}
           INTENT_ASSET: ${{ steps.downstream_intent.outputs.asset_name }}
           SOURCE_REPO: ${{ github.repository }}
         shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf release-verification
-          mkdir release-verification
-          gh release download "$TAG" --dir release-verification
-          actual_metadata_sha="$(python3 release_contract.py validate \
-            --metadata release-verification/release_metadata.json \
-            --asset-dir release-verification)"
-          [[ "$actual_metadata_sha" == "$EXPECTED_METADATA_SHA" ]]
-          for display_asset in CHANGELOG.md forum_changelog_diff.json; do
-            cmp "$display_asset" "release-verification/$display_asset"
-            [[ "$(stat -c '%s' "$display_asset")" == "$(stat -c '%s' "release-verification/$display_asset")" ]]
-            [[ "$(sha256sum "$display_asset" | cut -d' ' -f1)" == "$(sha256sum "release-verification/$display_asset" | cut -d' ' -f1)" ]]
-          done
-          if [[ -n "$INTENT_ASSET" ]]; then
-            python3 downstream_intent.py validate \
-              --source-repo "$SOURCE_REPO" \
-              --metadata release-verification/release_metadata.json \
-              --intent "release-verification/$INTENT_ASSET" >/dev/null
-          fi
-          expected_assets="$(jq -r --arg intent "$INTENT_ASSET" \
-            '[.archive.parts[].name, .manifest.name, .titles.name, .changelog.name,
-              "release_metadata.json", "CHANGELOG.md", "forum_changelog_diff.json"]
-             + (if $intent == "" then [] else [$intent] end) | sort | .[]' \
-            release_metadata.json)"
-          remote_assets="$(gh release view "$TAG" --json assets --jq '[.assets[].name] | sort | .[]')"
-          [[ "$remote_assets" == "$expected_assets" ]]
-          remote_target="$(gh release view "$TAG" --json targetCommitish --jq '.targetCommitish')"
-          [[ "$remote_target" == "$GITHUB_SHA" ]]
+        run: bash ./publish_release.sh verify
 
       - name: Publish verified release last
+        id: publish
+        timeout-minutes: 10
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
         shell: bash
-        run: |
-          set -euo pipefail
-          gh release edit "$TAG" --draft=false --latest
-          tag_target="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha')"
-          [[ "$tag_target" == "$GITHUB_SHA" ]]
+        run: bash ./publish_release.sh publish
 
       - name: Announce new books and new versions on the forum
         if: ${{ inputs.post_to_forum }}
@@ -390,3 +415,100 @@ jobs:
           # If the response is lost, this job fails without a blind retry; the
           # scheduled reconciler will observe the durable release intent first.
           python3 reconcile_downstream.py --source-repo "$SOURCE_REPO" --tag "$TAG"
+
+      # Publish checkpoint (E15).  Only on failure, only once the export and
+      # the collection of its outputs succeeded, and only while the release is
+      # unpublished: then the ~35-minute export is done and anything that broke
+      # after it (changelog, metadata, intent, draft, upload, read-back,
+      # publish) can be finished by publish-recovery.yml from these bytes
+      # instead of a full re-run.  A green run never enters either step.  The
+      # files are hard links (no copy, no disk); the zst is stored as-is,
+      # `compression-level: 0`, because recompressing it gains nothing.
+      - name: Save the publish checkpoint
+        id: checkpoint
+        if: failure() && steps.export.outcome == 'success' && steps.collect.outcome == 'success' && steps.publish.outcome != 'success'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          IS_INITIAL: ${{ steps.previous.outputs.is_initial }}
+          PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
+          PREVIOUS_METADATA_SHA256: ${{ steps.previous.outputs.metadata_sha256 }}
+          POST_TO_FORUM: ${{ inputs.post_to_forum }}
+          ORCHESTRATION_ID: ${{ inputs.orchestration_id }}
+          INTENT_ASSET: ${{ steps.downstream_intent.outputs.asset_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 release_checkpoint.py create \
+            --dir release-checkpoint \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --tag "$TAG" \
+            --target-sha "$GITHUB_SHA" \
+            --is-initial "$IS_INITIAL" \
+            --previous-tag "$PREVIOUS_TAG" \
+            --previous-metadata-sha256 "$PREVIOUS_METADATA_SHA256" \
+            --post-to-forum "$POST_TO_FORUM" \
+            --orchestration-id "$ORCHESTRATION_ID" \
+            --intent-asset "$INTENT_ASSET" \
+            --outcome "export=${{ steps.export.outcome }}" \
+            --outcome "collect=${{ steps.collect.outcome }}" \
+            --outcome "changelog=${{ steps.changelog.outcome }}" \
+            --outcome "metadata=${{ steps.metadata.outcome }}" \
+            --outcome "downstream_intent=${{ steps.downstream_intent.outcome }}" \
+            --outcome "upload=${{ steps.upload.outcome }}" \
+            --outcome "verify=${{ steps.verify.outcome }}" \
+            --outcome "publish=${{ steps.publish.outcome }}"
+          echo "::notice::Publish checkpoint saved.  Finish this release without re-exporting: run publish-recovery.yml with run_id=${GITHUB_RUN_ID} run_attempt=${GITHUB_RUN_ATTEMPT}."
+
+      - name: Upload the publish checkpoint
+        if: failure() && steps.checkpoint.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-checkpoint-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-checkpoint/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      # Performance and provenance leave the runner on every outcome (E02):
+      # the run that fails is the one whose numbers matter most.  Both steps
+      # are diagnostics and run after publish/dispatch, so neither may turn a
+      # published release's job red.  The container wrote these files as root;
+      # they are world-readable, the chown only tidies the workspace.
+      - name: Summarize performance
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -u
+          set +e
+          sudo chown -R "$(id -u):$(id -g)" ./output 2>/dev/null
+          mkdir -p output/performance
+          df -k / > output/performance/host_df_end.txt
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" \
+            > output/performance/job_steps.json || rm -f output/performance/job_steps.json
+          python3 perf_report.py summary \
+            --report output/performance/performance_report.json \
+            --jobs output/performance/job_steps.json \
+            --job-name "$GITHUB_JOB" \
+            --image-build output/performance/image_build.json >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo ""
+            echo "Free on / at the start: ${{ steps.disk.outputs.avail_gib }} GiB (cleanup run: ${{ steps.disk.outputs.needs_cleanup }}); at the end: $(( $(df --output=avail -k / | tail -n 1 | tr -d ' ') / 1024 / 1024 )) GiB."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Upload performance report and provenance
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            output/performance/
+            output/provenance/
+          if-no-files-found: warn
+          retention-days: 90

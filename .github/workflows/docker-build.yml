@@ -15,11 +15,14 @@ name: Docker image build
 #
 # The path list is the Dockerfile's build inputs: the Dockerfile, the
 # `.dockerignore` that decides what the build context contains, the compose file
-# that declares the same build, and `*.sh` / `*.py` — the COPY list
-# (`COPY *.sh *.py ./`, `COPY entrypoint.sh /app/entrypoint.sh`).  This repo has
-# no requirements file; Sefaria's is cloned inside the container by 05/07.  `*`
-# does not match `/` in a `paths:` glob, so these are repository-root files
-# only, which is exactly the COPY scope.
+# that declares the same build, `*.sh` / `*.py` — the COPY list
+# (`COPY *.sh *.py ./`, `COPY entrypoint.sh /app/entrypoint.sh`) — and `build/`,
+# whose tracked .gitignore files keep the two baked-input directories present.
+# This repo has no requirements file of its own; Sefaria's is fetched for the
+# resolved upstream commit by resolve_sefaria_project_ref.sh, exactly as
+# release.yml does, so the venv layer is built here too.  `*` does not match `/`
+# in a `paths:` glob, so `*.sh` / `*.py` are repository-root files only, which
+# is exactly the COPY scope.
 #
 # Do NOT make this a required status check: a path-filtered workflow never
 # reports on pull requests that touch none of these files.
@@ -34,6 +37,7 @@ on:
       - docker-compose*.yml
       - '*.sh'
       - '*.py'
+      - 'build/**'
       - .github/workflows/docker-build.yml
   pull_request:
     paths:
@@ -42,6 +46,7 @@ on:
       - docker-compose*.yml
       - '*.sh'
       - '*.py'
+      - 'build/**'
       - .github/workflows/docker-build.yml
 
 permissions:
@@ -69,6 +74,15 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e  # v4.3.0
 
+      # Same build context as the weekly: the upstream commit's requirements.txt
+      # is baked into the venv layer, so a Dockerfile change that breaks that
+      # layer fails here, not at 06:00 on the weekly.  It also lets the build
+      # below hit the weekly's cached venv layer whenever upstream has not
+      # changed requirements.txt since.
+      - name: Resolve the Sefaria-Project commit to build against
+        shell: bash
+        run: bash ./resolve_sefaria_project_ref.sh
+
       - name: Build the exporter image
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
         with:
@@ -84,8 +98,9 @@ jobs:
           load: false
           # Read the shared `type=gha` cache release.yml writes — same default
           # scope, same key — so a pull request usually starts from the weekly's
-          # warm layers.  Deliberately no `cache-to`: a write from a pull-request
-          # branch lands in that branch's own isolated cache scope, and ~1 GB per
-          # open branch would evict the one entry that actually saves the weekly
-          # its time.
+          # warm layers (the base image is digest-pinned in the Dockerfile, so
+          # both builds resolve the same FROM).  Deliberately no `cache-to`: a
+          # write from a pull-request branch lands in that branch's own isolated
+          # cache scope, and ~1 GB per open branch would evict the one entry
+          # that actually saves the weekly its time.
           cache-from: type=gha

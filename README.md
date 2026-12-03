@@ -68,12 +68,19 @@ bash 04_download_small_dump.sh
 ```
 bash 05_clone_sefaria_project.sh
 ```
+Set `SEFARIA_PROJECT_REF` to a full commit SHA to pin the checkout; the step
+fails if the checkout lands on any other commit.  Without it, the default
+branch HEAD is cloned (inside the image: the commit baked by
+`resolve_sefaria_project_ref.sh`, if any — see "Baked dependencies" below).
 
 6) Install build dependencies and Python requirements
 ```
 bash 06_install_build_deps.sh
 bash 07_pip_install_requirements.sh
 ```
+Step 06 calls `apt-get` only for packages `dpkg-query` reports missing.  Step 07
+skips pip only when the venv carries a baked copy of the exact same
+requirements.txt bytes; otherwise it installs as before.
 
 7) Fallback build for Google RE2 (only if needed by your environment)
 ```
@@ -169,6 +176,93 @@ Troubleshooting
 
 Stage measurements and the query-plan audit are recorded in
 [docs/PERFORMANCE_AUDIT.md](docs/PERFORMANCE_AUDIT.md).
+
+
+Baked dependencies (Docker)
+---------------------------
+`release.yml` (and the PR image build) runs `resolve_sefaria_project_ref.sh`
+before building the image: it resolves the upstream Sefaria-Project commit once
+and stages that commit's `requirements.txt` in `build/sefaria-requirements/` and
+the SHA in `build/sefaria-ref/` (both gitignored).  The Dockerfile installs the
+requirements into `/opt/venv` in a layer keyed on those bytes, so the ~75 s pip
+install leaves the weekly whenever upstream did not change requirements.txt.
+At runtime step 05 checks out exactly that commit and step 07 compares the
+checked-out requirements.txt with the baked copy byte for byte: identical →
+pip is skipped; different → the venv is recreated empty and installed from
+scratch (the cold path, identical to a run without a baked venv).  A plain local
+`docker compose up` without the resolve step bakes nothing and behaves as
+before.
+
+The base image is pinned by digest (`ARG BASE_IMAGE` in the Dockerfile), because
+every republished `ubuntu:24.04` invalidated the whole layer cache.  Security
+updates therefore arrive only when the digest is bumped: do it deliberately
+(monthly, or on an Ubuntu security notice for an installed package) with
+`docker buildx imagetools inspect ubuntu:24.04 --format '{{json .Manifest.Digest}}'`.
+
+
+Performance report and provenance
+---------------------------------
+Every numbered step runs under `perf_report.py step` (wall, user/sys CPU, peak
+RSS of the step's process tree, bytes read/written, container cgroup CPU/IO),
+and a background sampler records disk, memory and CPU every
+`PERF_SAMPLE_INTERVAL` seconds (default 5).  The entrypoint writes
+`output/performance/performance_report.json` from its EXIT trap, so a failed
+run reports too.  Scripts can split themselves into stages with
+`python3 perf_report.py mark begin|end <stage>` (or `perf_report.mark()` /
+`perf_report.stage()` from Python); without `PERF_DIR` this is a no-op.
+`output/provenance/environment.json` (written by `record_environment.py`)
+records the exporter and Sefaria-Project commits, image id/digest, mongod
+buildInfo, tool versions, a sorted `pip freeze --all` with its sha256, and the
+policy environment variables.  Neither ever goes under `exports/`, which is
+hashed into `manifest.txt`.  `release.yml` uploads both directories as the
+`performance-<run>-<attempt>` artifact and renders a summary table (container
+steps plus the job's own host-side steps) on every outcome.
+
+Disk: `release.yml` measures free space on `/` first and runs the runner cleanup
+only below `DISK_SKIP_CLEANUP_GIB`; below `DISK_HARD_MIN_GIB` after cleanup the
+job stops before any expensive work.
+
+
+Recovering a failed publish
+---------------------------
+When `release.yml` fails *after* its export succeeded (changelog, metadata,
+intent, draft/upload, read-back verification or publish), it saves the release
+inputs it had already produced as the Actions artifact
+`release-checkpoint-<run>-<attempt>` (14 days): the archive part(s),
+`manifest.txt`, `titles.json`, the outputs of every later step that succeeded,
+the resolved previous release, and `checkpoint.json` with the run's identity
+and the size and sha256 of every file.  The run's log ends with a notice
+naming the run id and attempt.  A successful run saves nothing: both
+checkpoint steps are skipped, and the publish steps run the same commands as
+before from `publish_release.sh`.
+
+To finish that release without exporting again, run **Recovery · Finish a
+failed Sefaria publish from its checkpoint** (`publish-recovery.yml`) with the
+failed run's id (and its attempt, if not the latest).  It shares
+`release.yml`'s concurrency group, so it never runs beside a weekly.  It
+publishes under the failed run's tag, run id, attempt and exporter commit, so
+the release is byte-for-byte the one that run would have published, and then
+posts to the forum (if that run asked to) and dispatches the downstream sync
+exactly as the weekly does.  It stops without writing when:
+
+* the run is not a completed, failed `release.yml` run of this repository whose
+  export and checkpoint upload succeeded;
+* any checkpoint file or `checkpoint.json` does not match;
+* the immutable chain head is no longer the release that run built on — a
+  newer release was published since, and publishing the old snapshot would
+  fork the chain or follow a newer snapshot with an older one.  Start a new
+  export instead;
+* the tag already has a published release (published releases are never
+  rewritten; a missing downstream dispatch is recovered by
+  `reconcile-downstream.yml`), a bare git tag, or more than one draft.
+
+The only thing it removes is that run's own unpublished draft (same tag,
+target commit and title), which nothing consumes, before uploading the assets
+again and verifying them byte for byte.  If the changelog had not been
+written, it unpacks the archive into `exports/` (the archive is exactly that
+tree) and regenerates it.  The weekly orchestrator in otzaria-library has
+already recorded the failed run; the recovery's own dispatch is what starts
+the downstream sync.
 
 
 Project goals and scope
