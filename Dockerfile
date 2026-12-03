@@ -167,6 +167,10 @@ WORKDIR /app
 
 # Copy all scripts and Python files
 COPY *.sh *.py ./
+# Data the pipeline reads at run time: the collections the export was profiled
+# to read (create_critical_indexes.py's default `read` index set).  Without it
+# the index pass falls back to the full upstream set — safe, but 4-6 min slower.
+COPY export_read_collections.json ./
 
 # Make all scripts executable
 RUN chmod +x *.sh

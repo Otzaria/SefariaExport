@@ -37,6 +37,7 @@ on:
       - docker-compose*.yml
       - '*.sh'
       - '*.py'
+      - export_read_collections.json
       - 'build/**'
       - .github/workflows/docker-build.yml
   pull_request:
@@ -46,6 +47,7 @@ on:
       - docker-compose*.yml
       - '*.sh'
       - '*.py'
+      - export_read_collections.json
       - 'build/**'
       - .github/workflows/docker-build.yml
 

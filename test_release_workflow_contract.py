@@ -654,5 +654,19 @@ class ReleaseWorkflowContractTest(unittest.TestCase):
                          upload.split("timeout-minutes: ")[1].split("\n")[0])
 
 
+class ImageContentsContractTest(unittest.TestCase):
+    def test_every_data_file_the_pipeline_reads_is_copied_into_the_image(self):
+        """The `read` index set fell back to `full` on the runner because its
+        JSON never reached /app: the Dockerfile copied only *.sh and *.py."""
+        root = Path(__file__).resolve().parent
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+        import create_critical_indexes
+        self.assertIn(f"COPY {create_critical_indexes.READ_COLLECTIONS_FILE_DEFAULT} ./", dockerfile)
+        self.assertTrue((root / create_critical_indexes.READ_COLLECTIONS_FILE_DEFAULT).is_file())
+        for workflow in ("docker-build.yml",):
+            text = (root / ".github/workflows" / workflow).read_text(encoding="utf-8")
+            self.assertEqual(2, text.count(f"- {create_critical_indexes.READ_COLLECTIONS_FILE_DEFAULT}"))
+
+
 if __name__ == "__main__":
     unittest.main()
