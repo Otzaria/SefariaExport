@@ -150,9 +150,18 @@ COPY build/sefaria-requirements/ /opt/sefaria-build/requirements/
 COPY 07_pip_install_requirements.sh 08_fallback_built_google_re2.sh /opt/sefaria-build/
 RUN cd /opt/sefaria-build && \
     if [ -s requirements/requirements.txt ]; then \
-        { bash ./07_pip_install_requirements.sh requirements || \
-          bash ./08_fallback_built_google_re2.sh requirements; } && \
-        cp requirements/requirements.txt "$VIRTUAL_ENV/.sefaria-requirements.txt"; \
+        # A failed bake must never fail the image: master installed at run
+        # time from the full checkout, and still does whenever no marker is
+        # written (e.g. upstream starts using `-r other.txt` / `-e ./pkg`,
+        # which a lone requirements.txt here cannot resolve).  The venv is
+        # emptied so a half-finished install cannot leak into that path.
+        if { bash ./07_pip_install_requirements.sh requirements || \
+             bash ./08_fallback_built_google_re2.sh requirements; }; then \
+            cp requirements/requirements.txt "$VIRTUAL_ENV/.sefaria-requirements.txt"; \
+        else \
+            echo "⚠️  Baking Sefaria's requirements failed; step 07 installs them at runtime." && \
+            python3.12 -m venv --clear "$VIRTUAL_ENV"; \
+        fi; \
     else \
         echo "No Sefaria-Project requirements in the build context; step 07 installs them at runtime."; \
     fi

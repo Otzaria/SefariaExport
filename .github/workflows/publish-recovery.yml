@@ -64,11 +64,6 @@ jobs:
           clean: true
           persist-credentials: false
 
-      - name: Validate release tooling
-        run: |
-          python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata
-          python3 -m unittest -v test_link_visibility.py test_release_contract.py test_downstream_intent.py test_reconcile_downstream.py test_dead_letter_acknowledgements.py test_resolve_release_chain_head.py test_release_workflow_contract.py test_post_to_forum.py test_generate_changelog.py test_release_checkpoint.py test_publish_release.py
-
       - name: Ensure GitHub CLI
         run: bash ./19_ensure_gh_cli.sh
 
@@ -88,6 +83,36 @@ jobs:
             args+=(--run-attempt "$RUN_ATTEMPT")
           fi
           python3 release_checkpoint.py inspect-run "${args[@]}"
+
+      # Everything below runs the failed run's OWN code.  The bytes a recovery
+      # may still have to produce (changelog, release_metadata.json, the
+      # downstream intent) are published under that run's identity — its tag,
+      # run id and exporter commit — so they must come from that commit, not
+      # from whatever the dispatch ref holds by now.  Only inspect-run above
+      # ran from the dispatch ref, to learn the commit.  Any run that saved a
+      # checkpoint carries the recovery tooling itself.
+      - name: Check out the failed run's exact exporter commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.run.outputs.head_sha }}
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Require that commit's recovery tooling
+        env:
+          HEAD_SHA: ${{ steps.run.outputs.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]]
+          test -f release_checkpoint.py
+          test -f publish_release.sh
+
+      - name: Validate release tooling
+        run: |
+          python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata
+          python3 -m unittest -v test_link_visibility.py test_release_contract.py test_downstream_intent.py test_reconcile_downstream.py test_dead_letter_acknowledgements.py test_resolve_release_chain_head.py test_release_workflow_contract.py test_post_to_forum.py test_generate_changelog.py test_release_checkpoint.py test_publish_release.py
 
       - name: Download the checkpoint
         uses: actions/download-artifact@v6

@@ -22,10 +22,17 @@ needs_pymongo = unittest.skipUnless(OperationFailure, "pymongo is not installed"
 
 
 class FakeCollection:
-    def __init__(self, result):
+    def __init__(self, result, index_ops=0):
         self.result = result
+        self.index_ops = index_ops
 
     def aggregate(self, pipeline):
+        if pipeline == [{"$indexStats": {}}]:
+            if isinstance(self.index_ops, Exception):
+                raise self.index_ops
+            if isinstance(self.result, Exception):
+                return iter([])
+            return iter([{"name": "_id_", "accesses": {"ops": self.index_ops}}])
         assert pipeline == [{"$collStats": {"queryExecStats": {}}}]
         if isinstance(self.result, Exception):
             raise self.result
@@ -69,8 +76,13 @@ class VerifyTests(unittest.TestCase):
         db = {"webpages": FakeCollection(stats(3)), "word_form": FakeCollection(stats(0))}
         with self.assertRaises(guard.GuardError) as caught:
             guard.verify(db, ["webpages", "word_form"])
-        self.assertIn("webpages (3 collection scan(s))", str(caught.exception))
+        self.assertIn("webpages (3 query/queries)", str(caught.exception))
         self.assertNotIn("word_form (", str(caught.exception))
+
+    def test_id_index_use_fails_too(self):
+        db = {"webpages": FakeCollection(stats(0), index_ops=2)}
+        with self.assertRaises(guard.GuardError):
+            guard.verify(db, ["webpages"])
 
     def test_a_missing_collection_counts_as_unread(self):
         db = {"gone": FakeCollection(OperationFailure("ns not found", 26))}
@@ -149,9 +161,14 @@ class RealMongoCounterTests(unittest.TestCase):
         db.command("collStats", "webpages")
         db.webpages.estimated_document_count()
         list(db.webpages.list_indexes())
-        db.webpages.find_one({"_id": 1})
         self.assertEqual(guard.verify(db, ["webpages", "absent"]), {"webpages": 0, "absent": 0})
         self.assertEqual(guard.verify(db, ["webpages"]), {"webpages": 0}, "the check counts itself")
+        list(db.webpages.find({"_id": {"$in": [1, 2]}}))
+        with self.assertRaises(guard.GuardError):
+            guard.verify(db, ["webpages"])
+        db.webpages.drop()
+        db.webpages.insert_many([{"url": str(i)} for i in range(10)])
+        self.assertEqual(guard.verify(db, ["webpages"]), {"webpages": 0})
         list(db.webpages.find({"refs": "3"}))
         with self.assertRaises(guard.GuardError):
             guard.verify(db, ["webpages"])

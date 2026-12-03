@@ -11,7 +11,10 @@
 #   bash ./publish_release.sh publish            publish the verified draft last
 #
 # Every subcommand is the run block release.yml carried inline before E15,
-# command for command and check for check, in the same order; only the
+# check for check, in the same order, with two deliberate differences:
+# resolve-previous takes the head's verified metadata from the resolver instead
+# of downloading it a second time (E12; the sha cross-check stays), and upload
+# logs size and throughput around `gh release upload` (E15).  Only the
 # workflow-specific identities arrive through the environment instead of
 # GITHUB_RUN_ID / GITHUB_RUN_ATTEMPT / GITHUB_SHA, because a recovery run must
 # publish under the identity of the run that exported (its run id, attempt,

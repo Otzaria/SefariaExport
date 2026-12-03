@@ -40,17 +40,17 @@ concurrency:
 
 env:
   TZ_NAME: ${{ inputs.timezone || 'Asia/Jerusalem' }}
-  # Disk policy (E10).  Run 33987734987 measured the job's own footprint at
-  # ~13 GiB (29G used after cleanup -> 42G peak: dump restore, 4.4G of exports,
-  # the 510M archive and the image).  Since then the exports grew to 4.8 GiB,
-  # the archive to ~1.0 GB, the image gained Sefaria's venv, and the read-back
-  # verification downloads the archive once more; ~16 GiB is a deliberately
-  # high estimate (unmeasured — the performance report below now records the
-  # real peak every week).  Cleanup is skipped at >= 2.5x that, and the job
-  # refuses to start the expensive part below 1.5x.  Run 47136540548 started
-  # with 87 GiB free and still spent 1:43 in a cleanup it did not need.
-  DISK_SKIP_CLEANUP_GIB: '40'
-  DISK_HARD_MIN_GIB: '24'
+  # Disk policy (E10), from the performance report's 5 s disk samples on four
+  # export-benchmark legs (run 47211307620): / went from 80.9 GiB free at the
+  # container's start to 61.4-62.3 GiB at the low point, i.e. the export itself
+  # (dump archive + extracted dump + MongoDB data + exports + archive) needs
+  # 18.7-19.5 GiB.  Before that the image build takes ~6 GiB (87 GiB free at
+  # job start in run 47136540548), and after it the read-back verification
+  # downloads the ~1 GB archive again: ~27 GiB in all.  The job refuses to start
+  # below 32 GiB (~1.2x) and skips the cleanup at >= 45 GiB (~1.7x); a runner
+  # starting with 87 GiB free no longer spends 1:43 freeing space it never uses.
+  DISK_SKIP_CLEANUP_GIB: '45'
+  DISK_HARD_MIN_GIB: '32'
 
 jobs:
   export_release:

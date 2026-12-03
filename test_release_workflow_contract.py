@@ -668,5 +668,24 @@ class ImageContentsContractTest(unittest.TestCase):
             self.assertEqual(2, text.count(f"- {create_critical_indexes.READ_COLLECTIONS_FILE_DEFAULT}"))
 
 
+class RecoveryToolingContractTest(unittest.TestCase):
+    def test_recovery_produces_bytes_with_the_failed_runs_own_code(self):
+        """Anything the recovery still generates is published under the failed
+        run's identity, so it must run that run's commit, checked out right
+        after the Actions API names it and before any download or generation."""
+        root = Path(__file__).resolve().parent
+        text = (root / ".github/workflows/publish-recovery.yml").read_text(encoding="utf-8")
+        names = re.findall(r"^      - name: (.+)$", text, flags=re.MULTILINE)
+        inspect = names.index("Verify the failed run through the Actions API")
+        checkout = names.index("Check out the failed run's exact exporter commit")
+        self.assertEqual(checkout, inspect + 1)
+        block = text.split("- name: Check out the failed run's exact exporter commit", 1)[1]
+        block = block.split("\n      - name:", 1)[0]
+        self.assertIn("ref: ${{ steps.run.outputs.head_sha }}", block)
+        for later in ("Validate release tooling", "Download the checkpoint",
+                      "Generate full machine changelog and filtered forum copy"):
+            self.assertGreater(names.index(later), checkout, later)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,15 +8,16 @@ to index_set_state.json.  Their equivalence rests on one fact: the export never
 queries them.  This check turns that fact into a run-time guarantee instead of
 a snapshot of one profile.
 
-MongoDB counts, per collection, every query plan that scanned the collection
-(`$collStats: {queryExecStats: {}}` -> `collectionScans.total`).  Verified on
-mongod 6.0.20: inserts, the collStats command, listIndexes, estimated counts
-and `_id` lookups (IDHACK) leave it at 0; find, count, distinct and aggregate
-each add 1.  On a collection with no secondary index every query other than an
-`_id` lookup is a collection scan, so 0 means "never queried" — and an `_id`
-lookup returns the same document whatever indexes exist.
+Two server counters together see every query on such a collection, whose only
+index is `_id_`: `$collStats: {queryExecStats: {}}` -> `collectionScans.total`
+counts the plans that scanned the collection, and `$indexStats` counts each
+use of `_id_` (an `_id` lookup, `{_id: {$in: ...}}`, an `_id` range or sort).
+Verified on mongod 6.0.20: inserts, the collStats command, listIndexes,
+estimated counts and both stats stages leave them at 0; find, count, distinct
+and aggregate add a scan, `_id` queries an `_id_` access.  The check is "never
+touched at all", deliberately stricter than "never planned differently".
 
-Any scan fails the run, naming the collection: a newer upstream started reading
+Any use fails the run, naming the collection: a newer upstream started reading
 it, and the index set must be re-profiled (or set SEFARIA_INDEX_SET=full).
 Nothing about this check is best-effort: an unreadable state file or a counter
 that cannot be read fails too.  It runs after the export and before step 16
@@ -66,13 +67,35 @@ def collection_scans(db, name: str) -> int:
     return total
 
 
+def index_accesses(db, name: str) -> int:
+    """Uses of any index of the collection (`$indexStats` ops); 0 when absent."""
+    from pymongo.errors import OperationFailure
+
+    try:
+        rows = list(db[name].aggregate([{"$indexStats": {}}]))
+    except OperationFailure as error:
+        if error.code == 26:
+            return 0
+        raise GuardError(f"$indexStats failed on {name}: {error}") from None
+    total = 0
+    for row in rows:
+        try:
+            ops = row["accesses"]["ops"]
+        except (KeyError, TypeError):
+            raise GuardError(f"$indexStats returned no access count for {name}: {row!r}") from None
+        if isinstance(ops, bool) or not isinstance(ops, int) or ops < 0:
+            raise GuardError(f"$indexStats returned a non-count for {name}: {ops!r}")
+        total += ops
+    return total
+
+
 def verify(db, names: list[str]) -> dict:
-    scans = {name: collection_scans(db, name) for name in names}
+    scans = {name: collection_scans(db, name) + index_accesses(db, name) for name in names}
     read = {name: count for name, count in scans.items() if count}
     if read:
         raise GuardError(
             "the export queried collection(s) that were deliberately left without "
-            "indexes: " + ", ".join(f"{name} ({count} collection scan(s))"
+            "indexes: " + ", ".join(f"{name} ({count} query/queries)"
                                     for name, count in sorted(read.items()))
             + ". Upstream now reads them: re-profile the export (export-benchmark.yml, "
             "candidate-profiled leg) and update export_read_collections.json, or run "

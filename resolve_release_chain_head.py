@@ -140,24 +140,37 @@ def published_releases(repo: str) -> list[dict]:
     return releases
 
 
-def download_metadata_asset(repo: str, asset_id: int) -> bytes:
+DOWNLOAD_BACKOFF_SECONDS = (2, 6)
+
+
+def download_metadata_asset(repo: str, asset_id: int, sleep=time.sleep) -> bytes:
     """The raw bytes of one release asset, fetched by its API id.
 
     `gh` keeps authentication and the cross-host redirect to the asset store
     (where the token must not be forwarded) out of this code.  The bytes are
     not trusted here: the caller checks them against the listing's size and
-    sha256 digest and the full metadata contract.
+    sha256 digest and the full metadata contract — which is also why a failed
+    call may simply be repeated: a retry can only ever return bytes that pass
+    the same checks.  Up to 8 of these run at once, so one transient 5xx or
+    secondary rate limit no longer ends the weekly on its first step.
     """
-    completed = subprocess.run(
-        [
-            "gh", "api",
-            "-H", "Accept: application/octet-stream",
-            f"repos/{repo}/releases/assets/{asset_id}",
-        ],
-        check=True,
-        stdout=subprocess.PIPE,
-    )
-    return completed.stdout
+    for attempt in range(len(DOWNLOAD_BACKOFF_SECONDS) + 1):
+        try:
+            completed = subprocess.run(
+                [
+                    "gh", "api",
+                    "-H", "Accept: application/octet-stream",
+                    f"repos/{repo}/releases/assets/{asset_id}",
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+            )
+            return completed.stdout
+        except subprocess.CalledProcessError:
+            if attempt == len(DOWNLOAD_BACKOFF_SECONDS):
+                raise
+            sleep(DOWNLOAD_BACKOFF_SECONDS[attempt])
+    raise AssertionError("unreachable")
 
 
 def download_workers() -> int:

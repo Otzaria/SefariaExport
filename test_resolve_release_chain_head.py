@@ -400,5 +400,32 @@ class BaselineDifferentialTest(unittest.TestCase):
                              hashlib.sha256((head_dir / "release_metadata.json").read_bytes()).hexdigest())
 
 
+
+class DownloadRetryTest(unittest.TestCase):
+    def test_transient_failures_are_retried_then_surface(self):
+        import subprocess as sp
+        from unittest import mock
+        import resolve_release_chain_head as resolver
+
+        outcomes = [sp.CalledProcessError(1, "gh"), sp.CalledProcessError(1, "gh"),
+                    sp.CompletedProcess(["gh"], 0, stdout=b"bytes")]
+        sleeps = []
+
+        def fake_run(*args, **kwargs):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with mock.patch.object(resolver.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(resolver.download_metadata_asset("o/r", 5, sleep=sleeps.append), b"bytes")
+        self.assertEqual(sleeps, [2, 6])
+        with mock.patch.object(resolver.subprocess, "run",
+                               side_effect=sp.CalledProcessError(1, "gh")) as run:
+            with self.assertRaises(sp.CalledProcessError):
+                resolver.download_metadata_asset("o/r", 5, sleep=lambda _s: None)
+        self.assertEqual(run.call_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
