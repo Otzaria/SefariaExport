@@ -116,3 +116,95 @@ The focused tests cover swallowed index creation errors, valid reverse and
 compound indexes, classic/SBE/nested plans, rejected alternatives, empty `EOF`
 plans, command errors, unknown explain output, and failure before a success log.
 They are included in both the normal test workflow and the release preflight.
+
+## Issue #8 implementation (December 2026)
+
+Every number below comes from `.github/workflows/export-benchmark.yml`, which
+runs the master commit and the candidate commit on separate GitHub runners at
+the same time, pinned to the same dump generation (`1796260340954594`) and the
+same Sefaria-Project commit, and then compares every exported byte.  Runs
+47202654138, 47211307620 and 47221011331 (5–6 legs each).
+
+### Output equivalence
+
+* All candidate legs — different runners, links knobs on and off, zstd -16 and
+  -18, the query profiler on — wrote the same 16,568 files byte for byte.
+* Against master, every file is identical except 80 `merged.json` whose only
+  difference is the order of `versions` (E13, below).  Each archive extracts to
+  exactly its own exports tree; consumers decode it with default zstd limits.
+* The comparison caught two real regressions during the work, both fixed:
+  a "parse both refs, retry on failure" fast path in the links loop (upstream
+  `Ref()` is not idempotent — `"Nefesh David on Zohar 1:238a"` raises on its
+  first call in a process and parses on the second — so the retry wrote 3 rows
+  the release drops), and the read-collections file missing from the image.
+
+### Stage times, master vs candidate (run 47221011331, m:ss)
+
+| stage | master | candidate |
+|---|---:|---:|
+| dump download + extract (E07) | 2:52 | 1:03 |
+| runtime setup / pip (E08) | 1:18 | 0:01 |
+| mongorestore | 1:33 | 1:36 |
+| index pass (E04) | 6:24 | 1:36 |
+| links export (E05/E06) | 7:02 | 5:54 |
+| schemas (`topics.slug`) | 1:02 | 0:19 |
+| compression (E03) | 11:41 | 11:36 |
+| container total | 33:33 | 24:11 |
+
+Runner hardware varies a lot: the same `zstd -18` step on identical input took
+1,798–3,183 CPU-seconds across legs (the CPU model is now recorded in
+`output/provenance/environment.json`), so single wall times are noisy.
+Ranges over every unprofiled leg of the three runs: links 3:56–5:56 with the
+ref cache and prefetch on vs 8:34–8:41 off; compression 357–425 s at
+-16 and 532–721 s at -18 vs 701–1,078 s for master's -19 (including the
+2026-12-03 release's 761 s).
+
+### What changed, and why it is equivalent
+
+* **E04 index pass.** Upstream's specs are captured from `ensure_indices()`
+  itself and built with one `createIndexes` per collection.  The query profile
+  (`mongo_query_profile.py`, 192,513 operations) shows the export reads 13
+  collections; `webpages` alone cost 356 s of a 358 s pass and is never read.
+  The default `read` set builds every upstream spec on the read collections and
+  none elsewhere, so no plan the export runs can change;
+  `verify_unread_collections.py` fails the run if anything touched an
+  unindexed collection (`$collStats` scans + `$indexStats` accesses).
+  The builds run on a client without Sefaria's 300 s socket timeout: master's
+  index pass died on it in 2 of 4 unchanged-master benchmark legs.
+* **`topics.slug`.** 12,062 `find({slug}).limit(n)` COLLSCANs (39 s profiled).
+  Equality on one field without a sort returns the same documents in the same
+  order (RecordId) from an index scan as from a WiredTiger collection scan.
+* **E05/E06 links.** Projection of the four fields the loop reads; stdlib
+  `csv` (byte-identical to `unicodecsv`, tested); a bounded tref→view cache
+  (4M entries; the corpus has 3,016,688 distinct refs) in front of upstream's
+  60k LRU; a background prefetch of the cursor; mongod's cache 4.5 GB (row work
+  433 s → 266 s).  Exactly one `Ref()` per side, in order, as before.
+* **E13 determinism.** `merged.json` `versions` was `list(set(...))`, so ~80
+  books changed bytes between two runs of the same commit on the same dump;
+  it is now in upstream's merge order (`priority` desc, `_id`).  The tar
+  stream is sorted with fixed mtime/owner.  One-time churn: those books'
+  `merged.json` change once in the next release's changelog.
+* **E03 compression.** zstd 1.5.7 (pinned tarball) at -18 with the same
+  window/job geometry: +0.13% bytes vs master's 1.5.5 at -19, about 0.7× the
+  CPU (instruction counts on the real corpus).  -16 is +2.8% bytes for about
+  0.45×; kept as `SEFARIA_ZSTD_LEVEL` for a deliberate decision.
+* **E08/E09/E10/E02/E01, E12/E15/E17/E21/E22**: see README "Tuning knobs",
+  "Baked dependencies", "Performance report and provenance" and "Recovering a
+  failed publish".
+
+### Considered and not done
+
+* **Restoring only the read collections** — an unrestored collection reads as
+  empty instead of failing loudly; the index guard covers the same risk
+  without that failure mode.
+* **E14 reuse of a previous export** — the weekly input tuple (dump generation,
+  Sefaria commit) changes every week, so a hit is essentially only a re-run,
+  which E15's checkpoint already covers without recomputing.
+* **E16 cross-run image cache / keep-alive** — ≤ ~21 s at stake; restoring
+  ~460 MB from the Actions cache costs about the same, and Pillow validation,
+  the real cost, cannot be skipped.
+* **E19 parallel links export / compact JSON** — workers must each load
+  Sefaria's library and re-split 300k-row chunks exactly; the cache + prefetch
+  already halve the stage.  Compact JSON would churn every book.
+* **E20 remote descriptors instead of read-back** — the default stays a real
+  download and byte comparison.
