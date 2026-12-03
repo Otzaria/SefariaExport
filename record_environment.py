@@ -119,6 +119,18 @@ def _os_release() -> str | None:
     return match.group(1) if match else None
 
 
+def _cpu_model() -> str | None:
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                key, _, value = line.partition(":")
+                if key.strip() == "model name":
+                    return value.strip()
+    except OSError:
+        pass
+    return platform.processor() or None
+
+
 def collect(out_dir: Path) -> dict:
     workspace = _workspace()
     build_inputs = None
@@ -180,6 +192,10 @@ def collect(out_dir: Path) -> dict:
             "kernel": platform.release(),
             "machine": platform.machine(),
             "nproc": os.cpu_count(),
+            # GitHub's 4-vCPU runners are not one machine type: the export
+            # benchmark measured the same zstd step at 1,798-3,183 CPU-seconds
+            # on identical input, so wall times only compare with this known.
+            "cpu_model": _cpu_model(),
         },
         "python_packages": _pip_freeze(out_dir),
         "policy_env": policy,
