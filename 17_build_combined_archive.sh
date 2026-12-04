@@ -128,7 +128,7 @@ fi
 
 # Archive all the contents of the exports directory.
 #
-# Level: -18, chosen on the real corpus (issue #8, E03).  Measured on the
+# Level: -16, chosen on the real corpus (issue #8, E03).  Measured on the
 # 2026-12-03 export (16,568 files, 5,124,761,600-byte tar) on an Apple M4 with
 # zstd 1.5.7, -T4, every candidate fed the identical deterministic tar stream
 # (see the tar section below).  The Mac was shared with other heavy jobs, so
@@ -152,14 +152,15 @@ fi
 # 990,828,023 for the very same tar (-1.27%), so compare ratios, not sizes.
 # Sorting the stream (below) is worth -0.18% at -19 and -0.15% at -10/-12.
 #
-# Why -18: per cycle it saves ~3-4 minutes of the job's biggest step and costs
-# ~16 MB more per release, which is ~2.6 s across the upload, the two
-# GitHub-hosted downloads (read-back, sync-manual-links) and the self-hosted
-# SeforimLibrary download at an assumed 100 Mbit/s.  Lower levels save more
-# seconds — -16 another ~4 minutes for +27 MB, -10 about 11 minutes in all
-# for +143 MB — but every byte is downloaded every cycle and then kept forever
-# on an immutable release, so how far to go is a policy decision; the level is
-# an env knob for exactly that A/B.
+# Why -16 (the maintainer's decision on the PR for issue #8): on the runner it
+# took 357-425 s where -18 took 532-721 s and master's -19 701-1,078 s, i.e.
+# ~7 minutes off the job's biggest step per cycle, for +2.8% bytes against
+# master's 1.5.5 at -19 (~27 MB more per release; ~4.4 s across the upload, the
+# two GitHub-hosted downloads (read-back, sync-manual-links) and the
+# self-hosted SeforimLibrary download at an assumed 100 Mbit/s).  Every byte is
+# downloaded every cycle and kept forever on an immutable release, so the
+# level stays an env knob: SEFARIA_ZSTD_LEVEL=18 gives +0.13% bytes vs master
+# for ~3-4 minutes more, -10 another ~4 minutes less for +143 MB.
 #
 # Where -19 spends its time: links/*.csv are 15% of the input and 3% of the
 # output but 31% of the instructions (763 MB -> 33.8 MB for 3.61e12 instructions
@@ -185,7 +186,7 @@ fi
 # Every knob can be overridden from the environment so the benchmark workflow
 # can A/B a setting on the real runner without editing this file; an empty
 # value means "the default".  Each one is validated before any work starts:
-#   SEFARIA_ZSTD_LEVEL  1..19                      (default 18)
+#   SEFARIA_ZSTD_LEVEL  1..19                      (default 16)
 #   SEFARIA_ZSTD_LONG   0 (no --long) or 10..27   (default 27)
 #   SEFARIA_ZSTD_JOB    -B job size, e.g. 16M      (default 16M)
 #   SEFARIA_ZSTD_OVLOG  0..9                      (default 6)
@@ -205,7 +206,7 @@ uint_in_range() {  # <value> <min> <max>
   esac
   [ "${#1}" -le 3 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
-ZSTD_LEVEL="${SEFARIA_ZSTD_LEVEL:-18}"
+ZSTD_LEVEL="${SEFARIA_ZSTD_LEVEL:-16}"
 ZSTD_LONG="${SEFARIA_ZSTD_LONG:-27}"
 ZSTD_JOB="${SEFARIA_ZSTD_JOB:-16M}"
 ZSTD_OVLOG="${SEFARIA_ZSTD_OVLOG:-6}"

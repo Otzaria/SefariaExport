@@ -184,10 +184,11 @@ ref cache and prefetch on vs 8:34–8:41 off; compression 357–425 s at
   it is now in upstream's merge order (`priority` desc, `_id`).  The tar
   stream is sorted with fixed mtime/owner.  One-time churn: those books'
   `merged.json` change once in the next release's changelog.
-* **E03 compression.** zstd 1.5.7 (pinned tarball) at -18 with the same
-  window/job geometry: +0.13% bytes vs master's 1.5.5 at -19, about 0.7× the
-  CPU (instruction counts on the real corpus).  -16 is +2.8% bytes for about
-  0.45×; kept as `SEFARIA_ZSTD_LEVEL` for a deliberate decision.
+* **E03 compression.** zstd 1.5.7 (pinned tarball) at -16 with the same
+  window/job geometry: +2.8% bytes (~27 MB) vs master's 1.5.5 at -19 for about
+  0.45× the CPU (instruction counts on the real corpus); on the runner
+  357–425 s vs 701–1,078 s.  Chosen by the maintainer over -18 (+0.13% bytes,
+  about 0.7× the CPU, 532–721 s); `SEFARIA_ZSTD_LEVEL=18` restores that.
 * **E08/E09/E10/E02/E01, E12/E15/E17/E21/E22**: see README "Tuning knobs",
   "Baked dependencies", "Performance report and provenance" and "Recovering a
   failed publish".

@@ -231,7 +231,7 @@ the real runner.  None changes an exported byte unless stated.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SEFARIA_ZSTD_LEVEL` | `18` | zstd level for the archive (1–19). Archive bytes only. |
+| `SEFARIA_ZSTD_LEVEL` | `16` | zstd level for the archive (1–19). Archive bytes only. |
 | `SEFARIA_ZSTD_LONG` / `SEFARIA_ZSTD_JOB` / `SEFARIA_ZSTD_OVLOG` | `27` / `16M` / `6` | zstd geometry. The window is capped at 27: every consumer decodes with zstd's default limit. |
 | `SEFARIA_INDEX_BUILD` | batched | `upstream` runs Sefaria's one-index-at-a-time `ensure_indices()` instead. |
 | `SEFARIA_INDEX_BUILD_PARALLELISM` | `2` | Collections built concurrently (one `createIndexes` per collection). |

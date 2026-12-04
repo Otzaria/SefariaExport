@@ -109,9 +109,9 @@ RUN retry curl -fsSL -o /usr/share/keyrings/githubcli-archive-keyring.gpg https:
 # installed to /usr/local/bin, ahead of noble's 1.5.5 on PATH.  Same flags,
 # fewer bytes: on the identical 2026-12-03 tar stream, 1.5.7 at -19 wrote
 # 990,828,023 B where the runner's 1.5.5 wrote 1,003,596,125 B (-1.27%,
-# issue #8 E03 benchmark).  That pays back most of the +1.6% that step 17's
-# move from -19 to -18 costs, so the archive stays about the size it was while
-# the longest stage of the job gets about a quarter faster.  The output is
+# issue #8 E03 benchmark).  That pays back part of the +4.35% that step 17's
+# move from -19 to -16 costs (+2.8% net vs the 1.5.5/-19 archive), while the
+# longest stage of the job takes about half the time.  The output is
 # still a standard zstd frame with a window <= 2^27, which every consumer's
 # decoder (zstd CLI via tar, zstd-jni) reads with its default limits; step 17
 # checks the level/window bounds itself.  `zstd -H` lists `-T#` only when the

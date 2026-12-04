@@ -62,8 +62,8 @@ jobs:
           BASELINE_REF: ${{ inputs.baseline_ref || 'master' }}
           CANDIDATE_REF: ${{ inputs.candidate_ref || github.sha }}
           # On a push the extra legs prove the links knobs off/on give the same
-          # bytes, and measure a lower archive level on the candidate itself.
-          CANDIDATE_ENV: ${{ github.event_name == 'push' && 'SEFARIA_LINKS_REF_CACHE=0 SEFARIA_LINKS_PREFETCH_DOCS=0;SEFARIA_ZSTD_LEVEL=16' || inputs.candidate_env }}
+          # bytes, and measure the denser -18 archive level on the candidate itself.
+          CANDIDATE_ENV: ${{ github.event_name == 'push' && 'SEFARIA_LINKS_REF_CACHE=0 SEFARIA_LINKS_PREFETCH_DOCS=0;SEFARIA_ZSTD_LEVEL=18' || inputs.candidate_env }}
         shell: bash
         run: |
           set -euo pipefail

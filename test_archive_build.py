@@ -346,6 +346,7 @@ class KnobTest(unittest.TestCase):
             default = _build(workspace, _env(workspace, SEFARIA_ZSTD_LEVEL="", SEFARIA_ZSTD_LONG=""))
             self.assertEqual(0, default.returncode, default.stderr)
             default_flags = re.search(r"at zstd (.+?), ", default.stdout).group(1)
+            self.assertTrue(default_flags.startswith("-16 "), default_flags)
             self.assertIn("--long=27", default_flags)
             self.assertIn("-B16M --zstd=ovlog=6", default_flags)
 
@@ -361,6 +362,7 @@ class ScriptContractTest(unittest.TestCase):
 
     def test_window_never_exceeds_what_consumers_decode_by_default(self):
         text = SCRIPT_17.read_text(encoding="utf-8")
+        self.assertIn('ZSTD_LEVEL="${SEFARIA_ZSTD_LEVEL:-16}"', text)
         self.assertIn('ZSTD_LONG="${SEFARIA_ZSTD_LONG:-27}"', text)
         self.assertIn('uint_in_range "${ZSTD_LONG}" 10 27', text)
         self.assertIn('uint_in_range "${ZSTD_LEVEL}" 1 19', text)
