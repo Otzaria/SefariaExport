@@ -687,5 +687,34 @@ class RecoveryToolingContractTest(unittest.TestCase):
             self.assertGreater(names.index(later), checkout, later)
 
 
+
+class BaselineFetchContractTest(unittest.TestCase):
+    """A shallow checkout lacks issue8_baseline.BASELINE_COMMIT; every workflow
+    step that runs a differential test must fetch it first, after its checkout
+    (the scheduled reconcile-downstream.yml failed on master without it)."""
+
+    def test_every_unittest_run_that_needs_the_baseline_fetches_it_first(self):
+        root = Path(__file__).resolve().parent
+        needs = {path.name for path in root.glob("test_*.py")
+                 if "issue8_baseline" in path.read_text(encoding="utf-8")}
+        self.assertIn("test_release_contract.py", needs)
+        checked = 0
+        for workflow in sorted((root / ".github" / "workflows").glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            for run in re.finditer(r"python3 -m unittest\b[^\n]*", text):
+                line = run.group(0)
+                tests = set(re.findall(r"test_\w+\.py", line))
+                if "discover" not in line and not tests & needs:
+                    continue
+                checked += 1
+                before = text[:run.start()]
+                checkout = before.rfind("uses: actions/checkout@")
+                fetch = before.rfind("python3 issue8_baseline.py")
+                self.assertGreater(checkout, -1, f"{workflow.name}: {line}")
+                self.assertGreater(fetch, checkout,
+                                   f"{workflow.name} runs {line!r} without "
+                                   "`python3 issue8_baseline.py` after its checkout")
+        self.assertGreaterEqual(checked, 4)
+
 if __name__ == "__main__":
     unittest.main()
