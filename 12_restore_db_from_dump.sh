@@ -21,16 +21,53 @@ if [ ! -d mongo_dump_pkg/sefaria ]; then
   echo "❌ mongo_dump_pkg/sefaria not found"; exit 1
 fi
 
+# mongorestore parallelism (issue #8, E11).  Defaults are mongorestore's own.
+#
+# * MONGORESTORE_PARALLEL_COLLECTIONS: collections restored at once.  Run
+#   47136540548: links (5.2 M docs, 2.23 GB) took the whole 93 s, every other
+#   collection was done 14 s before it, so more collections cannot shorten
+#   the restore; the knob is there for the benchmark, not raised.
+# * MONGORESTORE_INSERTION_WORKERS: >1 splits ONE collection's inserts across
+#   workers, so documents get RecordIds out of dump order.  Exports read that
+#   order back: the links cursor sorts on refs.0 only and its ties come back in
+#   RecordId order; unsorted finds return natural order.  Output bytes would
+#   then depend on thread timing, so >1 is refused unless
+#   MONGORESTORE_ALLOW_REORDER=true says the run is a measurement, not a release.
+# * MONGORESTORE_BATCH_SIZE: documents per insert batch (tool default 1000;
+#   the tool still splits a batch at 16 MB).  Same single worker, same order,
+#   fewer round trips.  Measured locally (mongorestore 100.9.4 → mongod 6.0.20,
+#   synthetic links.bson: 5,207,747 docs / 2.7 GB, host shared with other
+#   jobs): 1000 → 119 / 126 s; 10000 → 71 / 82 s; 50000 → 66 s.  Every run
+#   left natural (RecordId) order byte-identical to the dump file's order,
+#   while 4 insertion workers (33 s) did not — the reason for the guard above.
+#   Blank = the tool default.
+MONGORESTORE_PARALLEL_COLLECTIONS=${MONGORESTORE_PARALLEL_COLLECTIONS:-4}
+MONGORESTORE_INSERTION_WORKERS=${MONGORESTORE_INSERTION_WORKERS:-1}
+MONGORESTORE_BATCH_SIZE=${MONGORESTORE_BATCH_SIZE-10000}
+if [ "${MONGORESTORE_INSERTION_WORKERS}" != "1" ] && [ "${MONGORESTORE_ALLOW_REORDER:-false}" != "true" ]; then
+  echo "❌ MONGORESTORE_INSERTION_WORKERS=${MONGORESTORE_INSERTION_WORKERS} reorders documents inside a collection" \
+       "and can change exported bytes; set MONGORESTORE_ALLOW_REORDER=true only for a measurement run." >&2
+  exit 2
+fi
+restore_tuning=(--numParallelCollections "${MONGORESTORE_PARALLEL_COLLECTIONS}"
+                --numInsertionWorkersPerCollection "${MONGORESTORE_INSERTION_WORKERS}")
+if [ -n "${MONGORESTORE_BATCH_SIZE}" ]; then
+  restore_tuning+=(--batchSize "${MONGORESTORE_BATCH_SIZE}")
+fi
+
 # Phase 1: Restore DATA ONLY (no indexes) to avoid long-running index builds during import
-echo "▶️  Restoring data (no indexes)..."
+echo "▶️  Restoring data (no indexes): ${restore_tuning[*]}"
+restore_started=$(date +%s)
 mongorestore \
   --host "${MONGO_HOST}" \
   --port "${MONGO_PORT}" \
   --drop \
   --db "${MONGO_DB_NAME}" \
   --noIndexRestore \
+  "${restore_tuning[@]}" \
   "mongo_dump_pkg/sefaria"
 
+echo "⏱️  mongorestore: $(( $(date +%s) - restore_started ))s"
 echo "✅ Data restore completed."
 
 echo ""
@@ -98,6 +135,13 @@ if [ "${ENABLE_INDEXES_FROM_METADATA:-false}" = "true" ] && [ "$HAS_METADATA_ONL
   python ./apply_indexes_from_dump.py || echo "⚠️  apply_indexes_from_dump.py encountered errors; continuing without blocking the pipeline."
 fi
 
+# Nothing below reads the dump again.  Freeing its ~12.5 GB now (instead of
+# after the index build) lowers the peak disk use while mongod spills index
+# build sort runs to its own volume.
+if [ "${KEEP_MONGO_DUMP:-false}" != "true" ]; then
+  rm -rf mongo_dump_pkg
+fi
+
 # Create the indexes the export queries rely on. mongorestore --metadataOnly
 # does not always reapply the dump's secondary indexes (and the dump may not
 # even ship them), which forces COLLSCAN on every texts.find({title,language})
@@ -107,8 +151,12 @@ python ./create_critical_indexes.py
 # Ensure 'history' collection exists (some exports expect it)
 python ./ensure_history_collection.py
 
-if [ "${KEEP_MONGO_DUMP:-false}" != "true" ]; then
-  rm -rf mongo_dump_pkg
+# Benchmark-only (issue #8, E04): record every query the exports run, so the
+# collections and indexes they really use are known.  Turned on after the
+# index build so none of its own commands are recorded; the report is written
+# by `mongo_query_profile.py report` before the DB is dropped.
+if [ "${SEFARIA_MONGO_PROFILE:-0}" = "1" ]; then
+  python ./mongo_query_profile.py enable --state-out output/profile/mongo_profile_state.json
 fi
 
 echo "✅ Mongo restore complete."

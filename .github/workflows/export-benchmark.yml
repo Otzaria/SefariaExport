@@ -1,0 +1,312 @@
+name: Export benchmark (never publishes)
+
+# A/B measurement of the export pipeline on GitHub's own runners, as issue #8
+# requires for every performance change: the baseline commit and the candidate
+# commit run the whole container pipeline on separate runners, at the same
+# time, against the same dump generation and the same Sefaria-Project commit.
+# The comparison job then proves that every exported byte is identical (the
+# live-fetched textimages are reported separately) and that each archive
+# extracts to exactly its own exports tree, and tabulates per-stage wall time.
+#
+# It holds `contents: read` only and never creates a tag, a release, a draft or
+# a dispatch: nothing it does can reach the immutable release chain.
+#
+# Triggers:
+#   * a push to a `perf/**` branch whose head commit message contains `[bench]`
+#     (workflow_dispatch only works once a workflow exists on the default
+#     branch, and a perf branch needs the measurement before it merges);
+#   * workflow_dispatch, for later re-measurements from master.
+
+on:
+  push:
+    branches:
+      - 'perf/**'
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: Commit, branch or tag to measure as the baseline
+        required: false
+        default: master
+      candidate_ref:
+        description: 'Commit, branch or tag to measure as the candidate; empty means the dispatched ref'
+        required: false
+        default: ''
+      candidate_env:
+        description: 'Extra candidate legs: KEY=VALUE pairs separated by spaces, one leg per ";"-separated group'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: export-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pin:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[bench]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      baseline_sha: ${{ steps.pin.outputs.baseline_sha }}
+      candidate_sha: ${{ steps.pin.outputs.candidate_sha }}
+      sefaria_sha: ${{ steps.pin.outputs.sefaria_sha }}
+      dump_generation: ${{ steps.pin.outputs.dump_generation }}
+      legs: ${{ steps.pin.outputs.legs }}
+    steps:
+      - name: Pin every input both legs must share
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_REF: ${{ inputs.baseline_ref || 'master' }}
+          CANDIDATE_REF: ${{ inputs.candidate_ref || github.sha }}
+          # On a push the extra legs prove the links knobs off/on give the same
+          # bytes, and measure the denser -18 archive level on the candidate itself.
+          CANDIDATE_ENV: ${{ github.event_name == 'push' && 'SEFARIA_LINKS_REF_CACHE=0 SEFARIA_LINKS_PREFETCH_DOCS=0;SEFARIA_ZSTD_LEVEL=18' || inputs.candidate_env }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${BASELINE_REF}" --jq .sha)"
+          candidate_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CANDIDATE_REF}" --jq .sha)"
+          sefaria_sha="$(git ls-remote https://github.com/Sefaria/Sefaria-Project.git HEAD | cut -f1)"
+          generation="$(curl -fsSI https://storage.googleapis.com/sefaria-mongo-backup/dump_small.tar.gz \
+            | tr -d '\r' | awk -F': ' 'tolower($1)=="x-goog-generation"{print $2}')"
+          for value in "$baseline_sha" "$candidate_sha" "$sefaria_sha"; do
+            [[ "$value" =~ ^[0-9a-f]{40}$ ]]
+          done
+          [[ "$generation" =~ ^[0-9]+$ ]]
+          # The profiled leg measures nothing about speed (the profiler and
+          # cProfile both cost time); it exists to record which collections,
+          # indexes and functions the export actually uses.
+          legs="$(jq -cn --arg b "$baseline_sha" --arg c "$candidate_sha" --arg extra "$CANDIDATE_ENV" '
+            [ {leg:"baseline", sha:$b, env:""},
+              {leg:"candidate", sha:$c, env:""},
+              {leg:"candidate-profiled", sha:$c,
+               env:"SEFARIA_MONGO_PROFILE=1 SEFARIA_EXPORT_PROFILE=links"} ]
+            + ($extra | split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
+               | to_entries | map({leg:("candidate-extra-" + (.key + 1 | tostring)), sha:$c, env:.value}))')"
+          {
+            echo "baseline_sha=$baseline_sha"
+            echo "candidate_sha=$candidate_sha"
+            echo "sefaria_sha=$sefaria_sha"
+            echo "dump_generation=$generation"
+            echo "legs=$legs"
+          } >> "$GITHUB_OUTPUT"
+          echo "baseline=$baseline_sha candidate=$candidate_sha sefaria=$sefaria_sha dump_generation=$generation"
+
+  run:
+    needs: pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.pin.outputs.legs) }}
+    name: run (${{ matrix.leg }})
+    steps:
+      - name: Start the job clock
+        id: clock
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the benchmark tools
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          path: bench
+
+      - name: Checkout the leg's exporter commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: leg
+
+      - name: Prepare the leg's build context
+        working-directory: leg
+        env:
+          SEFARIA_PROJECT_REF: ${{ needs.pin.outputs.sefaria_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A commit that bakes Sefaria's dependencies into the image ships
+          # its own preparation script (issue #8, E08); the baseline commit
+          # has none and installs them at runtime, as master always did.
+          if [ -f ./resolve_sefaria_project_ref.sh ]; then
+            bash ./resolve_sefaria_project_ref.sh "$SEFARIA_PROJECT_REF"
+          else
+            echo "no resolve_sefaria_project_ref.sh in this commit"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e  # v4.3.0
+
+      - name: Build the leg's exporter image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
+        with:
+          context: leg
+          file: leg/Dockerfile
+          tags: sefaria-exporter:local
+          load: true
+          # Read-only use of the shared cache: a benchmark must never evict or
+          # replace the layers the weekly release relies on.
+          cache-from: type=gha
+
+      - name: Pin the leg's inputs through a compose override
+        working-directory: leg
+        env:
+          SEFARIA_SHA: ${{ needs.pin.outputs.sefaria_sha }}
+          DUMP_GENERATION: ${{ needs.pin.outputs.dump_generation }}
+          LEG_ENV: ${{ matrix.env }}
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "services:"
+            echo "  exporter:"
+            echo "    environment:"
+            echo "      - SEFARIA_PROJECT_REF=${SEFARIA_SHA}"
+            echo "      - SEFARIA_DUMP_GENERATION=${DUMP_GENERATION}"
+            echo "      - EXPORTER_COMMIT=${{ matrix.sha }}"
+            echo "      - EXPORTER_IMAGE_ID=${IMAGE_ID}"
+            for pair in $LEG_ENV; do
+              [[ "$pair" =~ ^[A-Z][A-Z0-9_]*=[^[:space:]]*$ ]]
+              echo "      - ${pair}"
+            done
+          } > bench.override.yml
+          cat bench.override.yml
+
+      - name: Run the export pipeline
+        id: export
+        working-directory: leg
+        env:
+          TS_STAMP: bench-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.leg }}
+          LEG_ENV: ${{ matrix.env }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The leg's pairs also reach docker-compose.yml's own interpolation
+          # (e.g. MONGO_WT_CACHE_GB / MONGO_MEMORY_LIMIT for the mongod service).
+          for pair in $LEG_ENV; do export "$pair"; done
+          # One retry from a clean slate.  master's index pass dies on a
+          # 300 s client socket timeout on slower runners (2 of 4 baseline
+          # legs in runs 47181930129 and 47211307620); without a baseline there
+          # is nothing to compare.  The retry is reported, never hidden.
+          for attempt in 1 2; do
+            if docker compose -f docker-compose.yml -f bench.override.yml up --abort-on-container-exit --exit-code-from exporter --no-attach mongodb; then
+              echo "attempts=$attempt" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::${{ matrix.leg }}: pipeline attempt $attempt failed"
+            [ "$attempt" -lt 2 ] || exit 1
+            docker compose -f docker-compose.yml -f bench.override.yml logs --timestamps --no-log-prefix --no-color exporter > "../exporter-attempt-$attempt.log" 2>&1 || true
+            docker compose -f docker-compose.yml -f bench.override.yml down --volumes --remove-orphans
+            sudo rm -rf exports output
+          done
+
+      - name: Collect timestamped exporter log
+        if: always()
+        working-directory: leg
+        shell: bash
+        run: |
+          set -u
+          mkdir -p ../result
+          docker compose -f docker-compose.yml -f bench.override.yml logs --timestamps --no-log-prefix --no-color exporter > ../result/exporter.log 2>&1 || true
+          docker compose -f docker-compose.yml -f bench.override.yml logs --no-color mongodb 2>/dev/null | grep -E '"s":"(W|E|F)"' > ../result/mongod-serious.log || true
+          docker compose -f docker-compose.yml -f bench.override.yml down --volumes --remove-orphans || true
+
+      - name: Hash outputs and round-trip the archive
+        id: collect
+        if: steps.export.outcome == 'success'
+        env:
+          DUMP_GENERATION: ${{ needs.pin.outputs.dump_generation }}
+          LEG: ${{ matrix.leg }}
+          LEG_SHA: ${{ matrix.sha }}
+          JOB_START: ${{ steps.clock.outputs.start }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" leg/exports leg/output
+          ( cd leg/exports && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum ) > result/tree.sha256
+          python3 bench/tools/benchmark/normalized_hashes.py leg/exports > result/tree.normalized.sha256
+          shopt -s nullglob
+          parts=(leg/output/sefaria-exports-*.tar.zst.part-*)
+          [[ ${#parts[@]} -gt 0 ]] || parts=(leg/output/sefaria-exports-*.tar.zst)
+          [[ ${#parts[@]} -gt 0 ]]
+          cat "${parts[@]}" | wc -c | tr -d ' ' > result/archive_bytes
+          # Decoded exactly as every consumer does: no --long / --memory, so a
+          # window above zstd's default 2^27 decode limit fails here too.
+          cat "${parts[@]}" | zstd -t -q
+          mkdir extracted
+          SECONDS=0
+          cat "${parts[@]}" | zstd -d -q -c | tar -xf - -C extracted
+          echo "decompress+extract: ${SECONDS}s" | tee result/decompress.txt
+          ( cd extracted && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum ) > result/archive.sha256
+          generation_end="$(curl -fsSI https://storage.googleapis.com/sefaria-mongo-backup/dump_small.tar.gz \
+            | tr -d '\r' | awk -F': ' 'tolower($1)=="x-goog-generation"{print $2}')"
+          sefaria_sha="$(jq -r .sefaria_project_sha leg/exports/metadata/link-visibility-v1.json)"
+          [ -f exporter-attempt-1.log ] && cp exporter-attempt-1.log result/
+          jq -n --arg leg "$LEG" --arg exporter "$LEG_SHA" --arg sefaria "$sefaria_sha" \
+                --arg g0 "$DUMP_GENERATION" --arg g1 "$generation_end" \
+                --argjson job "$(( $(date +%s) - JOB_START ))" \
+            '{leg:$leg, exporter_sha:$exporter, sefaria_project_sha:$sefaria,
+              dump_generation_start:$g0, dump_generation_end:$g1, job_seconds:$job}' > result/identity.json
+          python3 bench/tools/benchmark/stage_times.py result/exporter.log --output result/stages.json
+          # Whatever the leg's own instrumentation wrote outside exports/.
+          for dir in performance provenance profile; do
+            if [ -d "leg/output/$dir" ]; then cp -a "leg/output/$dir" "result/$dir"; fi
+          done
+          cp leg/output/manifest.txt result/manifest.txt
+          # The parts of the tree a links/metadata difference would be in,
+          # kept so a failed comparison can be diffed row by row (~45 MB).
+          tar -C leg/exports -cf - links metadata | zstd -10 -T0 -q -o result/links_metadata.tar.zst
+
+      - name: Upload the leg's measurements
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: bench-${{ matrix.leg }}
+          path: result/
+          if-no-files-found: warn
+          retention-days: 30
+
+  compare:
+    needs: [pin, run]
+    if: always() && needs.pin.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the benchmark tools
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download every leg
+        uses: actions/download-artifact@v6
+        with:
+          pattern: bench-*
+          path: legs
+
+      - name: Compare outputs and stage times
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls legs
+          candidates=()
+          for dir in legs/bench-candidate legs/bench-candidate-extra-* legs/bench-candidate-profiled; do
+            if [ -f "$dir/identity.json" ]; then
+              candidates+=("$dir")
+            else
+              echo "::warning::$dir produced no measurements (leg failed?)"
+            fi
+          done
+          [ -f legs/bench-baseline/identity.json ]
+          [ ${#candidates[@]} -gt 0 ]
+          python3 tools/benchmark/compare_runs.py legs/bench-baseline "${candidates[@]}" \
+            --summary summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"

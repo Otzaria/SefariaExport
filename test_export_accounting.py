@@ -104,6 +104,19 @@ class ProgressLineTest(unittest.TestCase):
 
 
 class ProgressTickerTest(unittest.TestCase):
+    def test_next_count_is_where_the_count_rule_fires(self):
+        clock = FakeClock()
+        ticker = ProgressTicker(1000, every=100, clock=clock)
+        self.assertEqual(1, ticker.next_count())
+        ticker.tick(1)
+        self.assertEqual(101, ticker.next_count())
+        for done in range(2, ticker.next_count()):
+            self.assertFalse(ticker.due(done))
+        self.assertTrue(ticker.due(101))
+        clock.now += 61
+        self.assertIsNotNone(ticker.tick(150))   # by the clock
+        self.assertEqual(250, ticker.next_count())
+
     def test_the_first_item_always_ticks_so_the_stage_looks_alive(self):
         ticker = ProgressTicker(1000, every=100, seconds=60.0, clock=FakeClock())
         self.assertIsNotNone(ticker.tick(1))
@@ -969,7 +982,7 @@ class ExitGateEndToEndTest(SefariaStubMixin, unittest.TestCase):
         self.addCleanup(restore)
         sys.modules[name] = module
 
-    def _drive_main(self, titles, broken=()):
+    def _drive_main(self, titles, broken=(), env=None, links=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         workspace = tmp.name
@@ -989,21 +1002,39 @@ class ExitGateEndToEndTest(SefariaStubMixin, unittest.TestCase):
         self._install_module("django", django)
         self._install_module("django.conf", conf)
 
-        env = mock.patch.dict(os.environ, {"GITHUB_WORKSPACE": workspace})
+        environ = {"GITHUB_WORKSPACE": workspace}
+        environ.update({k: v.replace("__EXPORTS__", export_base).replace("__WS__", workspace)
+                        for k, v in (env or {}).items()})
+        env = mock.patch.dict(os.environ, environ)
         env.start()
         self.addCleanup(env.stop)
+        for name in (run_exports.CONTINUE_AFTER_LOSS_ENV, run_exports.PROFILE_ENV,
+                     run_exports.PERF_DIR_ENV, run_exports.PROFILE_DIR_ENV, "PERF_DIR"):
+            if name not in environ:
+                os.environ.pop(name, None)
+        self.workspace = workspace
+        self.calls = []
+        for stage in ("export_schemas", "export_toc"):
+            original = getattr(ex, stage)
+            setattr(ex, stage, (lambda f, n: lambda: (self.calls.append(n), f())[1])(
+                original, stage))
+        links_stub = links or (lambda: {"links": 0})
         path = mock.patch.object(sys, "path", list(sys.path))
         path.start()
         self.addCleanup(path.stop)
         self.addCleanup(os.chdir, os.getcwd())
+        def run_links():
+            self.calls.append("links")
+            return links_stub()
+
         for name, stub in (("run_authors_export", lambda: None),
-                           ("run_links_export_extended", lambda: {"links": 0})):
+                           ("run_links_export_extended", run_links)):
             patcher = mock.patch.object(run_exports, name, stub)
             patcher.start()
             self.addCleanup(patcher.stop)
 
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
             code = run_exports.main()
         return code, buf.getvalue(), export_base
 
@@ -1030,6 +1061,126 @@ class ExitGateEndToEndTest(SefariaStubMixin, unittest.TestCase):
         self.assertEqual(0, code)
         self.assertIn("All exports completed successfully", out)
         self.assertNotIn("export incomplete", out)
+
+    # ---- E21: stop before the heavy stages once a title is known lost ----
+
+    def _report(self, export_base):
+        return json.loads((Path(export_base) / EXPORT_REPORT_DIRNAME / EXPORT_REPORT_FILENAME)
+                          .read_text(encoding="utf-8"))
+
+    def test_a_lost_title_stops_the_run_before_links_schemas_and_toc(self):
+        code, out, export_base = self._drive_main(
+            ["Genesis", "BrokenBook"], broken=["BrokenBook"])
+        self.assertEqual(1, code)
+        self.assertEqual([], self.calls)
+        self.assertNotIn("Running export_links", out)
+        self.assertNotIn("Running export_schemas", out)
+        self.assertIn("not running links, schemas, toc", out)
+        self.assertIn(run_exports.CONTINUE_AFTER_LOSS_ENV, out)
+        # The same named lost-title output as before…
+        self.assertIn("merged lost 1 (errors=1)", out)
+        self.assertIn("under names.<class>", out)
+        self.assertNotIn("All exports completed successfully", out)
+        # …and a complete report that says outright what did not run.
+        report = self._report(export_base)
+        self.assertEqual(["links", "schemas", "toc"], report["stages_not_run"])
+        self.assertNotIn("links", report)
+        self.assertNotIn("stage_failed", report)
+        self.assertEqual(1, report["merged"]["counts"]["errors"])
+        self.assertIn("BrokenBook", report["merged"]["names"]["errors"][0])
+        self.assertIn("versions", report)
+
+    def test_the_diagnostic_mode_runs_every_stage_and_still_fails(self):
+        code, out, export_base = self._drive_main(
+            ["Genesis", "BrokenBook"], broken=["BrokenBook"],
+            env={run_exports.CONTINUE_AFTER_LOSS_ENV: "1"})
+        self.assertEqual(1, code)
+        self.assertEqual(["links", "export_schemas", "export_toc"], self.calls)
+        self.assertIn("merged lost 1 (errors=1)", out)
+        self.assertNotIn("All exports completed successfully", out)
+        report = self._report(export_base)
+        self.assertNotIn("stages_not_run", report)
+        self.assertEqual({"links": 0}, report["links"])
+
+    def test_a_successful_report_gains_no_key(self):
+        code, _, export_base = self._drive_main(["Genesis", "Exodus"])
+        self.assertEqual(0, code)
+        self.assertEqual(["links", "export_schemas", "export_toc"], self.calls)
+        report_file = Path(export_base) / EXPORT_REPORT_DIRNAME / EXPORT_REPORT_FILENAME
+        report = json.loads(report_file.read_text(encoding="utf-8"))
+        self.assertEqual({"schema_version", "merged", "versions", "links"}, set(report))
+        # Byte-for-byte what the 1e8c730 builder writes for the same sections.
+        import test_links_export_equivalence as eq
+        oracle = eq.load_oracle()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = oracle.write_export_report(tmp, oracle.build_export_report(
+                report["merged"], report["versions"], report["links"]))
+            self.assertEqual(Path(path).read_bytes(), report_file.read_bytes())
+
+    def test_a_stage_that_raises_still_leaves_a_report_naming_it(self):
+        def boom():
+            raise RuntimeError("cursor died")
+
+        code, out, export_base = self._drive_main(["Genesis"], links=boom)
+        self.assertEqual(1, code)
+        self.assertIn("export step failed: cursor died", out)
+        report = self._report(export_base)
+        self.assertEqual("links", report["stage_failed"])
+        self.assertEqual(["schemas", "toc"], report["stages_not_run"])
+        self.assertNotIn("links", report)
+        self.assertEqual(1, report["merged"]["counts"]["written"])
+
+    def test_stage_timings_are_written_outside_the_export_tree(self):
+        code, out, export_base = self._drive_main(["Genesis"])
+        self.assertEqual(0, code)
+        perf = Path(self.workspace) / "output" / "performance" / run_exports.PERF_FILENAME
+        data = json.loads(perf.read_text(encoding="utf-8"))
+        self.assertEqual({"authors", "merged", "versions", "links", "schemas", "toc"},
+                         set(data["stages"]))
+        self.assertTrue(all(s["status"] == "ok" for s in data["stages"].values()))
+        self.assertIn("⏱️  stage links: wall", out)
+        self.assertFalse(any("performance" in str(p) or "pstats" in str(p)
+                             for p in Path(export_base).rglob("*")))
+
+    def test_a_requested_profile_lands_beside_the_timings(self):
+        code, out, export_base = self._drive_main(
+            ["Genesis"], env={run_exports.PROFILE_ENV: "links,merged"})
+        self.assertEqual(0, code)
+        profile_dir = Path(self.workspace) / "output" / "profile"
+        self.assertTrue((profile_dir / "links.pstats").is_file())
+        self.assertTrue((profile_dir / "merged.pstats").is_file())
+        text = (profile_dir / f"links-top{run_exports.PROFILE_TOP_N}.txt").read_text(
+            encoding="utf-8")
+        self.assertIn("by cumulative", text)
+        self.assertFalse((profile_dir / "versions.pstats").exists())
+
+    def test_stage_boundaries_reach_the_pipeline_wide_accounting(self):
+        import importlib.util
+        if importlib.util.find_spec("perf_report") is None:
+            self.skipTest("perf_report.py is not part of this checkout")
+        code, _, _ = self._drive_main(["Genesis"], env={"PERF_DIR": "__WS__/output/performance"})
+        self.assertEqual(0, code)
+        marks = [json.loads(line) for line in
+                 (Path(self.workspace) / "output" / "performance" / "marks.jsonl")
+                 .read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(
+            [(e, s) for s in ("authors", "merged", "versions", "links", "schemas", "toc")
+             for e in ("begin", "end")],
+            [(m["event"], m["stage"]) for m in marks])
+        self.assertTrue((Path(self.workspace) / "output" / "performance"
+                         / run_exports.PERF_FILENAME).is_file())
+
+    def test_measurements_are_refused_inside_the_export_tree(self):
+        code, out, export_base = self._drive_main(
+            ["Genesis"], env={run_exports.PERF_DIR_ENV: "__EXPORTS__/metadata/perf"})
+        self.assertEqual(0, code)
+        self.assertIn("refusing to write measurements under the exports tree", out)
+        self.assertFalse((Path(export_base) / "metadata" / "perf").exists())
+
+    def test_an_unknown_profile_stage_fails_before_any_work(self):
+        with self.assertRaisesRegex(RuntimeError, "unknown stage"):
+            self._drive_main(["Genesis"], env={run_exports.PROFILE_ENV: "linkz"})
+        self.assertEqual([], self.calls)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,303 @@
+name: Recovery · Finish a failed Sefaria publish from its checkpoint
+
+# Issue #8, E15.  When release.yml fails after its export succeeded (changelog,
+# metadata, intent, draft, upload, read-back or publish), it saves the release
+# inputs it had produced as `release-checkpoint-<run>-<attempt>`.  This
+# workflow finishes that run's release from those bytes, without restoring,
+# indexing, exporting or compressing again, and under that run's identity:
+# its tag, run id, attempt and exporter commit, so the release is the one the
+# failed run would have published.
+#
+# It reads before it writes and stops, without writing, when:
+#   - the run is not a completed, failed release.yml run of this repository
+#     whose export and checkpoint upload succeeded (Actions API, not the
+#     artifact);
+#   - any checkpoint file differs from checkpoint.json, or checkpoint.json
+#     differs from the run;
+#   - the immutable chain head is no longer the previous release that run
+#     built on (a newer release would be forked or followed by an older
+#     snapshot); start a new export instead;
+#   - a published release, a bare git tag or several drafts already carry the
+#     tag (published releases are immutable; a missing downstream dispatch is
+#     reconcile-downstream.yml's job).
+# The one write before the normal publish steps is the deletion of this run's
+# own unpublished draft, after its tag, target commit and title were matched.
+
+run-name: Sefaria publish recovery of release.yml run ${{ inputs.run_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The failed release.yml run id (from its URL)
+        type: string
+        required: true
+      run_attempt:
+        description: Its attempt; empty means the run's latest attempt
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  # Read the failed run, its jobs and its checkpoint artifact.  Nothing else.
+  actions: read
+
+# Exactly release.yml's group: a recovery can never run beside a weekly, and
+# a weekly queued behind it publishes after it (or the recovery, finding the
+# head moved, refuses).
+concurrency:
+  group: sefaria-export-release
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  recover_publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout the release tooling
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Ensure GitHub CLI
+        run: bash ./19_ensure_gh_cli.sh
+
+      - name: Verify the failed run through the Actions API
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          RUN_ATTEMPT: ${{ inputs.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          args=(--repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID" --github-output "$GITHUB_OUTPUT")
+          if [[ -n "$RUN_ATTEMPT" ]]; then
+            [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+            args+=(--run-attempt "$RUN_ATTEMPT")
+          fi
+          python3 release_checkpoint.py inspect-run "${args[@]}"
+
+      # Everything below runs the failed run's OWN code.  The bytes a recovery
+      # may still have to produce (changelog, release_metadata.json, the
+      # downstream intent) are published under that run's identity — its tag,
+      # run id and exporter commit — so they must come from that commit, not
+      # from whatever the dispatch ref holds by now.  Only inspect-run above
+      # ran from the dispatch ref, to learn the commit.  Any run that saved a
+      # checkpoint carries the recovery tooling itself.
+      - name: Check out the failed run's exact exporter commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.run.outputs.head_sha }}
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Require that commit's recovery tooling
+        env:
+          HEAD_SHA: ${{ steps.run.outputs.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]]
+          test -f release_checkpoint.py
+          test -f publish_release.sh
+
+      - name: Validate release tooling
+        run: |
+          python3 issue8_baseline.py
+          python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata
+          python3 -m unittest -v test_link_visibility.py test_release_contract.py test_downstream_intent.py test_reconcile_downstream.py test_dead_letter_acknowledgements.py test_resolve_release_chain_head.py test_release_workflow_contract.py test_post_to_forum.py test_generate_changelog.py test_release_checkpoint.py test_publish_release.py
+
+      - name: Download the checkpoint
+        uses: actions/download-artifact@v6
+        with:
+          name: ${{ steps.run.outputs.artifact }}
+          path: release-checkpoint
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify every checkpoint file and restore the reusable inputs
+        id: checkpoint
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          RUN_ATTEMPT: ${{ steps.run.outputs.run_attempt }}
+          HEAD_SHA: ${{ steps.run.outputs.head_sha }}
+          DISPLAY_TITLE: ${{ steps.run.outputs.display_title }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 release_checkpoint.py verify \
+            --dir release-checkpoint \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --target-sha "$HEAD_SHA" \
+            --display-title "$DISPLAY_TITLE" \
+            --restore-to . \
+            --github-output "$GITHUB_OUTPUT"
+
+      # The same resolution and checks as release.yml, then the result must be
+      # byte-for-byte what the failed run resolved.
+      - name: Resolve the exact previous immutable release
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_INITIAL: ${{ steps.checkpoint.outputs.is_initial }}
+        shell: bash
+        run: bash ./publish_release.sh resolve-previous
+
+      - name: Require the chain head the failed run built on
+        shell: bash
+        run: python3 release_checkpoint.py check-head --dir release-checkpoint --resolution previous-resolution.json
+
+      - name: Read the release under the tag before writing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.checkpoint.outputs.tag }}
+          TARGET_SHA: ${{ steps.checkpoint.outputs.target_sha }}
+        shell: bash
+        run: python3 release_checkpoint.py prepare-release --repo "$GITHUB_REPOSITORY" --tag "$TAG" --target-sha "$TARGET_SHA"
+
+      # Only when the failed run never finished its changelog.  The archive
+      # is the exact exports/ tree (17_build_combined_archive.sh, `-C exports
+      # .`, after which nothing writes exports/), and 22_generate_changelog.sh
+      # reads exports/ for exact version titles, so it is unpacked first.
+      - name: Generate full machine changelog and filtered forum copy
+        if: steps.checkpoint.outputs.has_changelog == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TS_STAMP: ${{ steps.checkpoint.outputs.tag }}
+          PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e exports
+          mkdir exports
+          shopt -s nullglob
+          parts=(sefaria-exports-*.tar.zst.part-*)
+          if [[ ${#parts[@]} -eq 0 ]]; then
+            parts=(sefaria-exports-*.tar.zst)
+          fi
+          [[ ${#parts[@]} -gt 0 ]]
+          cat "${parts[@]}" | tar --zstd -xf - -C exports
+          bash ./22_generate_changelog.sh
+
+      # Always rebuilt (one read of the archive: 1.0-1.3 s for the
+      # 1,003,596,125-byte archive, measured locally, see release_contract.py)
+      # and, when the failed run had built it, required to be the same bytes.
+      - name: Build canonical release metadata
+        id: metadata
+        env:
+          TAG: ${{ steps.checkpoint.outputs.tag }}
+          RUN_ID: ${{ steps.checkpoint.outputs.run_id }}
+          RUN_ATTEMPT: ${{ steps.checkpoint.outputs.run_attempt }}
+          SOURCE_COMMIT: ${{ steps.checkpoint.outputs.target_sha }}
+          PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
+          PREVIOUS_METADATA_SHA256: ${{ steps.previous.outputs.metadata_sha256 }}
+          HAS_METADATA: ${{ steps.checkpoint.outputs.has_metadata }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ./publish_release.sh metadata
+          if [[ "$HAS_METADATA" == true ]]; then
+            cmp release-checkpoint/release_metadata.json release_metadata.json
+          fi
+
+      - name: Build immutable downstream intent
+        if: steps.checkpoint.outputs.is_initial == 'false'
+        id: downstream_intent
+        env:
+          SOURCE_REPO: ${{ github.repository }}
+          HAS_INTENT: ${{ steps.checkpoint.outputs.has_intent }}
+          METADATA_SHA: ${{ steps.metadata.outputs.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ./publish_release.sh intent
+          if [[ "$HAS_INTENT" == true ]]; then
+            # The checkpoint's intent name pins the checkpoint's metadata,
+            # which the previous step required to equal the rebuilt one.
+            cmp "release-checkpoint/downstream-intent-$METADATA_SHA.json" "downstream-intent-$METADATA_SHA.json"
+          fi
+
+      - name: Create draft and upload immutable assets
+        timeout-minutes: 75
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.checkpoint.outputs.tag }}
+          TARGET_SHA: ${{ steps.checkpoint.outputs.target_sha }}
+          INTENT_ASSET: ${{ steps.downstream_intent.outputs.asset_name }}
+        shell: bash
+        run: bash ./publish_release.sh upload
+
+      - name: Download and verify every uploaded asset
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.checkpoint.outputs.tag }}
+          TARGET_SHA: ${{ steps.checkpoint.outputs.target_sha }}
+          EXPECTED_METADATA_SHA: ${{ steps.metadata.outputs.sha256 }}
+          INTENT_ASSET: ${{ steps.downstream_intent.outputs.asset_name }}
+          SOURCE_REPO: ${{ github.repository }}
+        shell: bash
+        run: bash ./publish_release.sh verify
+
+      # The concurrency group already keeps every weekly out; this second
+      # resolution (6.9 s with 8 workers, measured from a workstation, see
+      # resolve_release_chain_head.py) also catches a release published by
+      # hand while the draft was being uploaded.
+      - name: Require the same chain head immediately before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_INITIAL: ${{ steps.checkpoint.outputs.is_initial }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir pre-publish
+          python3 resolve_release_chain_head.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --output pre-publish/previous-resolution.json \
+            --allow-initial-baseline "$ALLOW_INITIAL"
+          cmp previous-resolution.json pre-publish/previous-resolution.json
+
+      - name: Publish verified release last
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.checkpoint.outputs.tag }}
+          TARGET_SHA: ${{ steps.checkpoint.outputs.target_sha }}
+        shell: bash
+        run: bash ./publish_release.sh publish
+
+      # The failed run never reached its forum step (it runs after publish),
+      # so this is the first and only announcement.
+      - name: Announce new books and new versions on the forum
+        if: steps.checkpoint.outputs.post_to_forum == 'true'
+        continue-on-error: true
+        env:
+          USER_NAME: ${{ secrets.USER_NAME }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          POST_TO_FORUM: "true"
+          TAG: ${{ steps.checkpoint.outputs.tag }}
+        run: python3 post_to_forum.py forum_changelog_diff.json --tag "$TAG" --only new-books --new-books-topic "${FORUM_NEW_BOOKS_TOPIC_ID:-1994}" --titles titles.json --prev-titles prev_titles.json
+
+      - name: Dispatch exact manual-link synchronization
+        if: steps.checkpoint.outputs.is_initial == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          TAG: ${{ steps.checkpoint.outputs.tag }}
+          SOURCE_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The helper performs a read-before-write and submits at most once.
+          # If the response is lost, this job fails without a blind retry; the
+          # scheduled reconciler will observe the durable release intent first.
+          python3 reconcile_downstream.py --source-repo "$SOURCE_REPO" --tag "$TAG"

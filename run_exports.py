@@ -133,6 +133,14 @@ class ProgressTicker:
         self._last_done = done
         return format_progress(done, self.total, now - self.started, counters)
 
+    def next_count(self) -> int:
+        """The smallest `done` at which the count rule alone makes `due` true.
+
+        Lets a hot loop skip `tick` (and the clock read inside `due`) on rows
+        that cannot be due by count, checking the clock rule only now and then.
+        """
+        return self._last_done + self.every if self._fired else 1
+
 
 def format_named(label, names, limit=NAMES_IN_LOG) -> str:
     """`   252 no_he_version: A, B, … and 222 more` — bounded, never silent.
@@ -300,7 +308,55 @@ MERGED_SKIP_CLASSES = tuple(
 )
 
 
-def _export_one_merged_title(ex, ref_cls, title, verbose) -> tuple:
+# --- deterministic merged "versions" -------------------------------------------
+#
+# Upstream builds merged.json's `versions` as `list(sourceset)` - the iteration
+# order of a Python `set` of (versionTitle, versionSource) tuples, which depends
+# on the per-process string hash seed.  Measured on the export benchmark (issue
+# #8, E13): two runs of the SAME exporter commit over the SAME dump generation
+# and Sefaria-Project commit wrote 79 merged.json files with different bytes,
+# so every weekly release reported ~80 books as changed that had not changed,
+# and SeforimLibrary stored their edition lists in a different order each week.
+#
+# The set's *contents* are untouched; only its order is fixed, to the order in
+# which upstream itself merges the versions: `priority` descending, then `_id`
+# - the exact sort of `prepare_merged_text_for_export`'s texts query.  The first
+# entry is therefore the version that wins the merge.  A pair the query does not
+# return (not expected) sorts after the ranked ones, by its repr, so the order
+# never depends on the hash seed either way.
+
+
+def merged_versions_rank(db, title) -> dict:
+    """`{(versionTitle, versionSource): position}` in upstream's merge order."""
+    rank = {}
+    cursor = db.texts.find(
+        {"title": title, "language": "he"},
+        {"versionTitle": 1, "versionSource": 1},
+    ).sort([["priority", -1], ["_id", 1]])
+    for position, text in enumerate(cursor):
+        rank.setdefault((text.get("versionTitle"), text.get("versionSource")), position)
+    return rank
+
+
+def order_merged_versions(prepped, title, version_order) -> None:
+    """Reorder `prepped["versions"]` in place; single-version docs are left alone."""
+    versions = prepped.get("versions")
+    if not isinstance(versions, list) or len(versions) < 2:
+        return
+    rank = version_order(title)
+    unranked = len(rank)
+
+    def key(version):
+        try:
+            position = rank.get(tuple(version), unranked)
+        except TypeError:  # an unhashable element: keep it, after the ranked ones
+            position = unranked
+        return position, repr(version)
+
+    prepped["versions"] = sorted(versions, key=key)
+
+
+def _export_one_merged_title(ex, ref_cls, title, verbose, version_order=None) -> tuple:
     """Export one title. Returns `(class, detail)` and never raises.
 
     Upstream's per-title prints are captured rather than streamed: they are the
@@ -329,6 +385,8 @@ def _export_one_merged_title(ex, ref_cls, title, verbose) -> tuple:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
             prepped = ex.prepare_merged_text_for_export(title, lang="he")
             if prepped:
+                if version_order is not None:
+                    order_merged_versions(prepped, title, version_order)
                 ex.write_text_doc_to_disk(prepped)
     except Exception as e:  # pragma: no cover - upstream failure path
         replay_chatter(title, buf.getvalue().splitlines())
@@ -377,7 +435,9 @@ def run_merged_export_he_only(ex) -> dict:
     ticker = ProgressTicker(total)
 
     for idx, title in enumerate(titles, 1):
-        outcome, detail = _export_one_merged_title(ex, Ref, title, verbose)
+        outcome, detail = _export_one_merged_title(
+            ex, Ref, title, verbose,
+            version_order=lambda t: merged_versions_rank(db, t))
         counts[outcome] += 1
         if outcome != "written":
             names[outcome].append(
@@ -694,11 +754,24 @@ def _side_mask(anchor, other, anchor_ref, perek_refs, parasha_refs) -> int:
     Each bit is one `continue` in get_links(). Note the second filter measures
     the OTHER side against the OTHER side's own depth, not the anchor's.
     """
+    return _side_mask_with_depths(anchor, _node_depth(anchor), other, _node_depth(other),
+                                  anchor_ref, perek_refs, parasha_refs)
+
+
+def _side_mask_with_depths(anchor, depth, other, other_depth,
+                           anchor_ref, perek_refs, parasha_refs) -> int:
+    """`_side_mask` with both `_node_depth`s already read.
+
+    The links loop computes the two masks of a row from the same two Refs, so
+    it reads each side's depth once instead of twice (four `_node_depth` calls
+    per row become two). `_node_depth` is a pure read of a plain attribute
+    (`index_node` is set in Ref.__init__, `depth` in the node's __init__), so
+    reading it once or twice yields the same value. The mask still depends on
+    BOTH sides: nothing here is memoised per anchor.
+    """
     mask = 0
-    depth = _node_depth(anchor)
     if depth is None or len(anchor.sections) != depth:
         mask |= SUPPRESS_ANCHOR_NOT_SEGMENT
-    other_depth = _node_depth(other)
     if other_depth is None or len(other.sections) + 1 < other_depth:
         mask |= SUPPRESS_OTHER_TOO_COARSE
     if anchor_ref in perek_refs:
@@ -831,6 +904,258 @@ def format_category_timings(cat_seconds, cat_rows, top=5) -> str:
     )
 
 
+LINKS_CSV_HEADER = (
+    "Citation 1",
+    "Citation 2",
+    "Conection Type",
+    "Text 1",
+    "Text 2",
+    "Category 1",
+    "Category 2",
+    "Char Level Data 1",
+    "Char Level Data 2",
+    "Suppression Mask 1",
+    "Suppression Mask 2",
+)
+
+# Upstream's chunking: a new links{N}.csv every 300,000 link *documents*,
+# skipped ones included, so the boundaries are a function of the cursor
+# position alone.
+LINKS_DOCS_PER_FILE = 300000
+
+# A tuple, not a set, on purpose: `type` is raw BSON, and set membership would
+# raise on an unhashable value where tuple membership compares with `==`.
+_COMMENTARY_TYPES = ("commentary", "Commentary", "targum", "Targum")
+
+# The progress ticker's time check costs a clock read; it is made once every
+# this many rows instead of on every one of 5.2M. At the measured ~12k rows/s
+# that is a check every ~0.1 s against a 60 s cadence. The count-based ticks
+# (every 10%) still land on exactly the same rows.
+_PROGRESS_CLOCK_EVERY = 1024
+
+_ROW_SKIPPED = object()
+
+# Tuning knobs. Each one changes how fast the rows arrive, never which rows or
+# in which order (see the equivalence tests in test_links_export_equivalence.py
+# and the export benchmark, whose legs with and without them wrote the same
+# 16,568 files byte for byte).
+#
+# Defaults measured on GitHub runners (export benchmark run 47202654138, same
+# dump generation and Sefaria-Project commit on every leg):
+#   cache 0, prefetch 0           links 514-521 s (fetch 80-84 s, rows 433-434 s)
+#   cache 4,000,000 + prefetch    links 250 s (fetch 6 s, rows 243 s),
+#     100,000                     exporter peak RSS 2.7 GiB instead of 1.7 GiB
+# The cache keeps one small view per distinct ref string; the corpus has
+# 3,016,688 of them, so 4M never evicts.  The prefetch thread overlaps mongod's
+# cursor work with the row loop.  `0` switches either off.
+LINKS_REF_CACHE_DEFAULT = 4_000_000
+LINKS_PREFETCH_DEFAULT = 100_000
+LINKS_BATCH_SIZE_ENV = "SEFARIA_LINKS_BATCH_SIZE"
+LINKS_REF_CACHE_ENV = "SEFARIA_LINKS_REF_CACHE"
+LINKS_PREFETCH_ENV = "SEFARIA_LINKS_PREFETCH_DOCS"
+
+# Bounds for the knobs: a typo must fail the stage at its first line rather
+# than run 5.2M rows with a nonsense value.
+_BATCH_SIZE_RANGE = (0, 1_000_000)   # 0 = the driver's default batching
+_REF_CACHE_RANGE = (0, 5_000_000)
+_PREFETCH_RANGE = (0, 2_000_000)   # documents held ahead of the loop
+
+
+def env_int(name, default, bounds) -> int:
+    """An integer knob from the environment, or `default` when unset/empty."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"{name}={raw!r} is not an integer") from None
+    low, high = bounds
+    if not low <= value <= high:
+        raise RuntimeError(f"{name}={value} is outside [{low}, {high}]")
+    return value
+
+
+class _RefView:
+    """The four attributes of a Ref the links loop reads, and nothing else.
+
+    Every one is a plain instance attribute Ref.__init__ always sets
+    (sefaria/model/text.py: `index`, `book`, `sections`, `index_node`), so a
+    view taken right after `Ref(tref)` returns exactly what the Ref would
+    later. `__slots__` makes any other attribute an AttributeError: if the
+    loop ever starts reading something new, it fails loudly instead of
+    silently diverging from an uncached Ref.
+    """
+
+    __slots__ = ("book", "index", "index_node", "sections")
+
+    def __init__(self, oref):
+        self.book = oref.book
+        self.index = oref.index
+        self.index_node = oref.index_node
+        self.sections = oref.sections
+
+
+def cached_ref_parser(ref_cls, max_entries):
+    """`ref_cls`, or a bounded tref -> _RefView cache in front of it.
+
+    Sefaria's own Ref cache is an LRU of whole Ref objects capped at 60,000
+    entries (RefCacheType, REF_CACHE_LIMIT_KEY default); the links export asks
+    it for ~10.4M refs, about half of them in random order (side 2 of a cursor
+    sorted on refs.0), so it evicts and re-parses the same strings. A view is a
+    few pointers, so many more of them fit in the same memory.
+
+    Equivalence: for one tref string, Ref() returns a Ref whose four viewed
+    attributes depend only on the string (Sefaria's own cache hands back an
+    object built from a *different* string with the same normal form, which
+    has the same node, sections and index). Only successful parses are cached,
+    so a failing tref raises from `ref_cls` every time, exactly as before. Only
+    non-empty `str` keys are cached: anything else is raw BSON that goes
+    straight to `ref_cls` and fails (or not) exactly as it did.
+
+    Bounded: when the cache holds `max_entries` views it is emptied and starts
+    over. Which entries survive changes only how often `ref_cls` runs, never
+    what the loop sees.
+    """
+    if max_entries <= 0:
+        return ref_cls
+    cache = {}
+    get = cache.get
+
+    def parse(tref):
+        if type(tref) is not str or not tref:
+            return ref_cls(tref)
+        view = get(tref)
+        if view is None:
+            view = _RefView(ref_cls(tref))
+            if len(cache) >= max_entries:
+                cache.clear()
+            cache[tref] = view
+        return view
+
+    parse.cache = cache
+    return parse
+
+
+def _open_links_csv(path, number):
+    """links{N}.csv, opened for the stdlib csv writer.
+
+    Byte-identical to unicodecsv over a binary file: on Python 3 unicodecsv is
+    `csv.writer(excel)` writing through a wrapper that encodes every write as
+    UTF-8 (strict), which is what a UTF-8 text file with newline='' does —
+    pinned by test_links_export_equivalence.CsvEncoderEquivalenceTest.
+    """
+    return open(os.path.join(path, f"links{number}.csv"), "w",
+                encoding="utf-8", newline="", buffering=1 << 20)
+
+
+class _LinksTiming:
+    """Where the links stage's wall time goes, cheaply.
+
+    Two clock reads per row — the same number the old per-row category timer
+    took — split each row's time into *waiting on the cursor* (getMore round
+    trip + BSON decode, in `next()`) and *processing* (parse, masks, CSV);
+    the old `cat_seconds` started after the fetch, so it could not see the
+    former at all (issue #8, E02).
+    """
+
+    __slots__ = ("fetch", "process", "skipped", "aggregates", "sidecar", "total")
+
+    def __init__(self):
+        self.fetch = 0.0
+        self.process = 0.0
+        self.skipped = 0.0
+        self.aggregates = 0.0
+        self.sidecar = 0.0
+        self.total = 0.0
+
+    def as_dict(self) -> dict:
+        return {name: round(getattr(self, name), 3) for name in self.__slots__}
+
+
+_PREFETCH_CHUNK_DOCS = 1024
+
+
+def iter_prefetched(cursor, ahead_docs):
+    """Iterate `cursor` with up to ~`ahead_docs` documents fetched ahead on a thread.
+
+    The cursor is driven by a single background thread, so pymongo still sees
+    one sequential consumer; documents are handed over in fetch order through
+    a bounded FIFO, so the main thread sees exactly the sequence it would have
+    seen, while the next getMore (mongod's IXSCAN+FETCH, the network) overlaps
+    with the row processing. An exception on the thread is re-raised in the
+    caller at the position it happened; `close()` (or abandoning the
+    generator) stops the thread.
+
+    Sized in documents, not batches: the next getMore can only start once the
+    loop has drained the queue below `ahead_docs`, so to hide a server batch
+    the queue must hold about as many documents as mongod needs time to fetch
+    one batch. Documents cross the thread boundary in chunks of
+    `_PREFETCH_CHUNK_DOCS`, one queue operation per chunk rather than per row.
+    """
+    import queue
+    import threading
+
+    if ahead_docs <= 0:
+        yield from cursor
+        return
+
+    handoff = queue.Queue(maxsize=max(1, -(-ahead_docs // _PREFETCH_CHUNK_DOCS)))
+    stop = threading.Event()
+    done = object()
+    chunk_docs = _PREFETCH_CHUNK_DOCS
+
+    def put(item) -> bool:
+        while not stop.is_set():
+            try:
+                handoff.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def pump():
+        chunk = []
+        try:
+            for doc in cursor:
+                chunk.append(doc)
+                if len(chunk) >= chunk_docs:
+                    if not put(chunk):
+                        return
+                    chunk = []
+            if chunk and not put(chunk):
+                return
+            put(done)
+        except BaseException as exc:  # handed to the consumer, never lost
+            # The documents fetched before the failure first, so the caller
+            # fails at exactly the position a plain loop would have.
+            if chunk and not put(chunk):
+                return
+            put(exc)
+        finally:
+            # The thread that drove the cursor ends it, on every path.
+            close = getattr(cursor, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:  # pragma: no cover - best effort on teardown
+                    pass
+
+    worker = threading.Thread(target=pump, name="links-prefetch", daemon=True)
+    worker.start()
+    try:
+        while True:
+            item = handoff.get()
+            if item is done:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield from item
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+
+
 def run_links_export_extended() -> dict:
     """Replacement for `ex.export_links()` — adds word-level anchor fields.
 
@@ -848,16 +1173,31 @@ def run_links_export_extended() -> dict:
 
     Consumers that index columns by header name are unaffected by the
     trailing additions.
+
+    Every output byte and counter is pinned against the implementation at
+    1e8c730 by test_links_export_equivalence.py; the speedups here change how
+    fast rows arrive and are processed, never which rows or in which order.
     """
+    import csv
     import hashlib
     import json
-    import unicodecsv as csv
     from collections import Counter
 
     from sefaria.helper.text import get_parasha_ref_set, get_talmud_perek_ref_set
     from sefaria.model.text import Ref
     from sefaria.system.database import db
     from sefaria.system.exceptions import InputError
+
+    from links_query import (
+        LINKS_EXPORT_FILTER,
+        LINKS_EXPORT_PROJECTION,
+        LINKS_EXPORT_SORT,
+    )
+
+    # Knobs first: a bad value fails here, before 5.2M rows, not after.
+    batch_size = env_int(LINKS_BATCH_SIZE_ENV, 0, _BATCH_SIZE_RANGE)
+    ref_cache_entries = env_int(LINKS_REF_CACHE_ENV, LINKS_REF_CACHE_DEFAULT, _REF_CACHE_RANGE)
+    prefetch_docs = env_int(LINKS_PREFETCH_ENV, LINKS_PREFETCH_DEFAULT, _PREFETCH_RANGE)
 
     # Authoritative sets, straight from Sefaria's own helpers. Hoisted out of
     # the row loop: they are lru_cached but this runs millions of times.
@@ -892,141 +1232,187 @@ def run_links_export_extended() -> dict:
         total_links = 0
     print(f"Exporting links (extended): {total_links or 'an unknown number of'} "
           f"link documents...", flush=True)
+    print(f"   cursor: projection={sorted(LINKS_EXPORT_PROJECTION)} "
+          f"batch_size={batch_size or 'driver default'} "
+          f"prefetch={prefetch_docs or 'off'} "
+          f"ref_cache={ref_cache_entries or 'off'}", flush=True)
     # Every 10% of the collection or every 60s, whichever lands first.
     ticker = ProgressTicker(total_links,
                             every=max(1, total_links // 10) if total_links else 10 ** 9,
                             seconds=60.0)
 
+    parse = cached_ref_parser(Ref, ref_cache_entries)
+    perf_counter = time.perf_counter
+    timing = _LinksTiming()
+    stage_started = perf_counter()
+
     link_file_number = 0
     csvfile = None
     writer = None
+    writerow = None
     seen = 0
+    written = 0
+    chunk_left = 0
+    next_tick = 1  # the first row always ticks
 
     def report_progress(force=False):
+        nonlocal next_tick
         line = ticker.tick(seen, {
-            "written": field_counts["written"],
+            "written": written,
             "charLevelData": field_counts["charLevelData"],
             "unparsable": field_counts["refs_unparsable"],
             "malformed": field_counts["refs_malformed"] + field_counts["charLevelData_malformed"],
         }, force=force)
         if line:
             print(line, flush=True)
+        next_tick = ticker.next_count()
 
-    links = db.links.find().sort([["refs.0", 1]])
-    new_links_file_size = 300000
-    for i, link in enumerate(links):
-        row_started = time.perf_counter()
-        seen = i + 1
-        if i % new_links_file_size == 0:
-            filename = os.path.join(path, f"links{link_file_number}.csv")
-            if csvfile is not None:
-                csvfile.close()
-            csvfile = open(filename, 'wb')
-            writer = csv.writer(csvfile)
-            writer.writerow([
-                    "Citation 1",
-                    "Citation 2",
-                    "Conection Type",
-                    "Text 1",
-                    "Text 2",
-                    "Category 1",
-                    "Category 2",
-                    "Char Level Data 1",
-                    "Char Level Data 2",
-                    "Suppression Mask 1",
-                    "Suppression Mask 2",
-            ])
-            link_file_number += 1
+    cursor = db.links.find(LINKS_EXPORT_FILTER, LINKS_EXPORT_PROJECTION,
+                           sort=LINKS_EXPORT_SORT)
+    if batch_size:
+        cursor = cursor.batch_size(batch_size)
+    rows = iter_prefetched(cursor, prefetch_docs)
+    try:
+        row_done = perf_counter()
+        for link in rows:
+            row_started = perf_counter()
+            timing.fetch += row_started - row_done
+            seen += 1
+            if not chunk_left:
+                if csvfile is not None:
+                    csvfile.close()
+                csvfile = _open_links_csv(path, link_file_number)
+                writer = csv.writer(csvfile)
+                writerow = writer.writerow
+                writerow(LINKS_CSV_HEADER)
+                link_file_number += 1
+                chunk_left = LINKS_DOCS_PER_FILE
+            chunk_left -= 1
 
-        # A malformed link document (missing/short refs) must not kill a
-        # 50-minute export run — skip it, but keep it visible in the summary.
-        refs = link.get("refs")
-        if not isinstance(refs, list) or len(refs) < 2:
-            field_counts["refs_malformed"] += 1
-            print(f"⚠️  malformed refs on link {link.get('_id')}: {refs!r}")
-            report_progress()
-            continue
-
-        try:
-            (oref1, oref2), (tref1, tref2), rules = parse_link_refs(refs, Ref, InputError)
-        except InputError:
-            # Upstream drops these on the floor.  Keep the count and every pair
-            # (a few hundred), grouped by the side that failed, so a shipped
-            # book losing links is not hidden behind alphabetically-first
-            # lexicon headwords.
-            field_counts["refs_unparsable"] += 1
-            unparsable_refs.append(f"{refs[0]} ↔ {refs[1]}")
-            for tref in refs[:2]:
+            # Stays the sentinel unless the row is written (a category itself
+            # may be any BSON value, None included).
+            category = _ROW_SKIPPED
+            # A malformed link document (missing/short refs) must not kill a
+            # 50-minute export run — skip it, but keep it visible in the summary.
+            refs = link.get("refs")
+            if not isinstance(refs, list) or len(refs) < 2:
+                field_counts["refs_malformed"] += 1
+                print(f"⚠️  malformed refs on link {link.get('_id')}: {refs!r}")
+            else:
                 try:
-                    parse_link_refs([tref], Ref, InputError)
+                    # Exactly one Ref() per side, in order, as before issue #8.
+                    # Not a "parse both, then retry through parse_link_refs"
+                    # fast path: upstream Ref() is not idempotent. The export
+                    # benchmark (run 47211307620) found refs whose FIRST
+                    # Ref() in a process raises InputError and whose second
+                    # succeeds (e.g. "Nefesh David on Zohar 1:238a"), so a
+                    # retry turned 3 rows the release drops into written rows
+                    # and changed links14.csv, both aggregates and the report.
+                    (oref1, oref2), (tref1, tref2), rules = parse_link_refs(
+                        refs, parse, InputError)
                 except InputError:
-                    unparsable_by_title[unparsable_ref_title(tref)] += 1
-            report_progress()
-            continue
-        if rules:
-            # Counted per link document: by_rule counts a document once per
-            # rule even when both of its sides were rewritten; `sides` counts
-            # the rewritten ref strings.
-            field_counts["refs_rewritten"] += 1
-            field_counts["refs_rewritten_sides"] += len(rules)
-            rewritten_by_rule.update(set(rules))
-            if new_form_link_exists(db.links, (tref1, tref2)):
-                field_counts["legacy_duplicate"] += 1
+                    # Upstream drops these on the floor.  Keep the count and every pair
+                    # (a few hundred), grouped by the side that failed, so a shipped
+                    # book losing links is not hidden behind alphabetically-first
+                    # lexicon headwords.
+                    field_counts["refs_unparsable"] += 1
+                    unparsable_refs.append(f"{refs[0]} ↔ {refs[1]}")
+                    for tref in refs[:2]:
+                        try:
+                            parse_link_refs([tref], parse, InputError)
+                        except InputError:
+                            unparsable_by_title[unparsable_ref_title(tref)] += 1
+                    oref1 = None
+                if oref1 is not None and rules:
+                    # Counted per link document: by_rule counts a document once per
+                    # rule even when both of its sides were rewritten; `sides` counts
+                    # the rewritten ref strings.
+                    field_counts["refs_rewritten"] += 1
+                    field_counts["refs_rewritten_sides"] += len(rules)
+                    rewritten_by_rule.update(set(rules))
+                    if new_form_link_exists(db.links, (tref1, tref2)):
+                        field_counts["legacy_duplicate"] += 1
+                        oref1 = None
+                if oref1 is not None:
+                    char_level = link.get("charLevelData")
+                    char_cells = ("", "")
+                    if isinstance(char_level, list) and len(char_level) == 2:
+                        char_cells = (dumps(char_level[0]), dumps(char_level[1]))
+                        field_counts["charLevelData"] += 1
+                    elif char_level is not None:
+                        field_counts["charLevelData_malformed"] += 1
+                        print(f"⚠️  malformed charLevelData on {link['refs']}: {char_level!r}")
+
+                    # Per-side visibility, decided here because this is the only place the
+                    # TermSet, index_node depths and both Refs exist together. Each mask
+                    # reads BOTH sides; only the depth reads are shared.
+                    depth1 = _node_depth(oref1)
+                    depth2 = _node_depth(oref2)
+                    mask1 = _side_mask_with_depths(oref1, depth1, oref2, depth2,
+                                                   tref1, perek_refs, parasha_refs)
+                    mask2 = _side_mask_with_depths(oref2, depth2, oref1, depth1,
+                                                   tref2, perek_refs, parasha_refs)
+                    if mask1:
+                        suppressed_sides[1] += 1
+                        for bit, name in SUPPRESSION_BITS.items():
+                            if mask1 & bit:
+                                suppressed_by_side_and_bit[(1, name)] += 1
+                    if mask2:
+                        suppressed_sides[2] += 1
+                        for bit, name in SUPPRESSION_BITS.items():
+                            if mask2 & bit:
+                                suppressed_by_side_and_bit[(2, name)] += 1
+
+                    link_type = link.get("type", "")
+                    index1 = oref1.index
+                    category = index1.categories[0]
+                    index2 = oref2.index
+                    writerow((
+                        tref1,
+                        tref2,
+                        link_type,
+                        oref1.book,
+                        oref2.book,
+                        category,
+                        index2.categories[0],
+                        char_cells[0],
+                        char_cells[1],
+                        mask1,
+                        mask2,
+                    ))
+
+                    # `tuple(sorted([a, b]))` for two items, without the list:
+                    # sorted() swaps exactly when `b < a` (a two-element run).
+                    title1 = index1.title
+                    title2 = index2.title
+                    book_link = (title2, title1) if title2 < title1 else (title1, title2)
+                    links_by_book[book_link] += 1
+                    if link_type not in _COMMENTARY_TYPES:
+                        links_by_book_without_commentary[book_link] += 1
+                    written += 1
+                    cat_rows[category] += 1
+
+            row_done = perf_counter()
+            if category is _ROW_SKIPPED:
+                timing.skipped += row_done - row_started
+            else:
+                cat_seconds[category] += row_done - row_started
+            if seen >= next_tick or not seen & (_PROGRESS_CLOCK_EVERY - 1):
                 report_progress()
-                continue
-
-        char_level = link.get("charLevelData")
-        char_cells = ["", ""]
-        if isinstance(char_level, list) and len(char_level) == 2:
-            char_cells = [dumps(char_level[0]), dumps(char_level[1])]
-            field_counts["charLevelData"] += 1
-        elif char_level is not None:
-            field_counts["charLevelData_malformed"] += 1
-            print(f"⚠️  malformed charLevelData on {link['refs']}: {char_level!r}")
-
-        # Per-side visibility, decided here because this is the only place the
-        # TermSet, index_node depths and both Refs exist together.
-        mask1 = _side_mask(oref1, oref2, tref1, perek_refs, parasha_refs)
-        mask2 = _side_mask(oref2, oref1, tref2, perek_refs, parasha_refs)
-        for side, mask in ((1, mask1), (2, mask2)):
-            if mask:
-                suppressed_sides[side] += 1
-                for bit, name in SUPPRESSION_BITS.items():
-                    if mask & bit:
-                        suppressed_by_side_and_bit[(side, name)] += 1
-
-        link_type = link.get("type", "")
-        category = oref1.index.categories[0]
-        writer.writerow([
-            tref1,
-            tref2,
-            link_type,
-            oref1.book,
-            oref2.book,
-            category,
-            oref2.index.categories[0],
-            char_cells[0],
-            char_cells[1],
-            mask1,
-            mask2,
-        ])
-
-        book_link = tuple(sorted([oref1.index.title, oref2.index.title]))
-        links_by_book[book_link] += 1
-        if link_type not in ("commentary", "Commentary", "targum", "Targum"):
-            links_by_book_without_commentary[book_link] += 1
-        field_counts["written"] += 1
-        cat_rows[category] += 1
-        cat_seconds[category] += time.perf_counter() - row_started
-        report_progress()
+                row_done = perf_counter()
+    finally:
+        rows.close()
 
     report_progress(force=True)
+    field_counts["written"] = written
 
     if csvfile is not None:
         csvfile.close()
+    timing.process = sum(cat_seconds.values()) + timing.skipped
 
     def write_aggregate_file(counter, filename):
-        with open(os.path.join(path, filename), 'wb') as aggfile:
+        with open(os.path.join(path, filename), "w", encoding="utf-8",
+                  newline="", buffering=1 << 20) as aggfile:
             agg_writer = csv.writer(aggfile)
             agg_writer.writerow([
                 "Text 1",
@@ -1040,14 +1426,17 @@ def run_links_export_extended() -> dict:
                     link[1],
                 ])
 
+    aggregates_started = perf_counter()
     write_aggregate_file(links_by_book, "links_by_book.csv")
     write_aggregate_file(links_by_book_without_commentary, "links_by_book_without_commentary.csv")
+    timing.aggregates = perf_counter() - aggregates_started
 
     # QA sidecar. NOT the source of the decision — that ships per row above —
     # but it lets a consumer verify its own derivation against Sefaria's sets.
     def digest(refs_set) -> str:
         return hashlib.sha256("\n".join(sorted(refs_set)).encode("utf-8")).hexdigest()
 
+    sidecar_started = perf_counter()
     meta_dir = os.path.join(export_base, "metadata")
     os.makedirs(meta_dir, exist_ok=True)
     sefaria_project_sha = _sefaria_project_sha()
@@ -1075,6 +1464,8 @@ def run_links_export_extended() -> dict:
     }
     with open(os.path.join(meta_dir, "link-visibility-v1.json"), "w", encoding="utf-8") as vf:
         json.dump(visibility, vf, ensure_ascii=False, indent=2, sort_keys=True)
+    timing.sidecar = perf_counter() - sidecar_started
+    timing.total = perf_counter() - stage_started
 
     print(f"✅ links export done in {format_duration(ticker.elapsed)}: "
           f"links={seen} = written={field_counts['written']} "
@@ -1086,6 +1477,16 @@ def run_links_export_extended() -> dict:
     timings = format_category_timings(cat_seconds, cat_rows)
     if timings:
         print(f"   slowest categories: {timings}")
+    # The whole stage, not just the rows the category timer sees: `fetch` is
+    # time blocked in the cursor (getMore + BSON decode; with prefetch on,
+    # only the part the background thread could not hide).
+    print(f"   ⏱️  links timing: fetch {timing.fetch:.1f}s · rows {timing.process:.1f}s "
+          f"(skipped rows {timing.skipped:.1f}s) · aggregates {timing.aggregates:.1f}s · "
+          f"sidecar {timing.sidecar:.1f}s · total {timing.total:.1f}s", flush=True)
+    if ref_cache_entries:
+        print(f"   ref cache: {len(parse.cache)} views held at the end "
+              f"(limit {ref_cache_entries})")
+    record_stage_detail("links", timing.as_dict())
     if field_counts["refs_rewritten"]:
         print(f"   legacy refs rewritten on {field_counts['refs_rewritten']} links "
               f"({field_counts['refs_rewritten_sides']} sides): written="
@@ -1265,7 +1666,8 @@ def run_authors_export() -> None:
     )
 
 
-def build_export_report(merged=None, versions=None, links=None) -> dict:
+def build_export_report(merged=None, versions=None, links=None,
+                        stages_not_run=(), stage_failed=None) -> dict:
     """The machine-readable half of the accounting.
 
     The log names at most 30 titles per class; this names all of them, and it
@@ -1276,11 +1678,25 @@ def build_export_report(merged=None, versions=None, links=None) -> dict:
     Deliberately free of timings and timestamps: the file is hashed into
     manifest.txt, and two runs over the same dump should differ only where the
     data differs.
+
+    A run that stopped early says so instead of looking complete:
+    `stages_not_run` names every stage that never started (E21: a lost title
+    stops the run before links/schemas/TOC) and `stage_failed` the one that
+    raised. Both keys exist only on a failed run, so the report a successful
+    run ships is byte-for-byte what it was, and schema_version stays 1: the
+    keys are additive, a failed run's report never reaches a release (the
+    archive is built only after a zero exit), and no consumer parses it
+    (SeforimLibrary, otzaria-library and LinkerToOtzaria do not read it at
+    all; release.yml only uploads it as the failure artifact).
     """
     report = {"schema_version": EXPORT_REPORT_SCHEMA_VERSION}
     for name, section in (("merged", merged), ("versions", versions), ("links", links)):
         if section is not None:
             report[name] = section
+    if stages_not_run:
+        report["stages_not_run"] = list(stages_not_run)
+    if stage_failed:
+        report["stage_failed"] = stage_failed
     return report
 
 
@@ -1379,6 +1795,179 @@ def flatten_hebrew_dirs(export_base: str) -> None:
             pass
 
 
+# --- stage measurement (issue #8, E02) ----------------------------------------
+#
+# Wall/CPU/peak-RSS per stage, printed as one `⏱️` line and written as JSON
+# OUTSIDE exports/ (so nothing measured is hashed into manifest.txt or lands in
+# the archive), plus an opt-in cProfile of chosen stages for the benchmark's
+# profiled leg. Measuring never fails the export: a perf file that cannot be
+# written is a warning.
+
+PERF_DIR_ENV = "SEFARIA_PERF_DIR"            # else $PERF_DIR (entrypoint), else <workspace>/output/performance
+PROFILE_DIR_ENV = "SEFARIA_PROFILE_DIR"      # default <workspace>/output/profile
+PROFILE_ENV = "SEFARIA_EXPORT_PROFILE"       # e.g. "links" or "merged,links" or "all"
+PERF_FILENAME = "run_exports_stages.json"
+PROFILE_TOP_N = 50
+
+EXPORT_STAGES = ("authors", "merged", "versions", "links", "schemas", "toc")
+# The stages a lost title stops (E21): everything after the text passes.
+STAGES_AFTER_TEXTS = ("links", "schemas", "toc")
+
+# Diagnostic mode: keep exporting after a lost title to collect every other
+# failure too. The run still exits 1 and still publishes nothing.
+CONTINUE_AFTER_LOSS_ENV = "SEFARIA_EXPORT_CONTINUE_AFTER_LOSS"
+
+_stage_details = {}
+
+
+def record_stage_detail(stage, detail) -> None:
+    """Extra per-stage numbers (e.g. the links fetch/process split) for the perf file."""
+    _stage_details[stage] = detail
+
+
+def env_flag(name) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def profiled_stages() -> frozenset:
+    """The stages named in SEFARIA_EXPORT_PROFILE; an unknown name is an error."""
+    raw = os.environ.get(PROFILE_ENV, "").strip()
+    if not raw:
+        return frozenset()
+    names = {n.strip() for n in raw.split(",") if n.strip()}
+    if "all" in names:
+        return frozenset(EXPORT_STAGES)
+    unknown = sorted(names - set(EXPORT_STAGES))
+    if unknown:
+        raise RuntimeError(f"{PROFILE_ENV} names unknown stage(s) {unknown}; "
+                           f"valid: {', '.join(EXPORT_STAGES)} or all")
+    return frozenset(names)
+
+
+def _perf_marker():
+    """perf_report.mark (the pipeline-wide accounting), or None when absent."""
+    try:
+        import perf_report
+    except Exception:  # not shipped / not importable: our own JSON still exists
+        return None
+    return getattr(perf_report, "mark", None)
+
+
+def _max_rss_mib() -> float:
+    try:
+        import resource
+    except ImportError:  # pragma: no cover - not on Linux/macOS
+        return 0.0
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # Linux reports KiB, macOS bytes.
+    return rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0
+
+
+class StageRecorder:
+    """Runs the export stages, timing each and profiling the ones asked for."""
+
+    def __init__(self, perf_dir, profile_dir, profile=frozenset(), export_base=None):
+        self.perf_dir = perf_dir
+        self.profile_dir = profile_dir
+        self.profile = profile
+        self.export_base = export_base
+        self.stages = {}
+        self._mark = _perf_marker()
+
+    def _outside_exports(self, path) -> bool:
+        """Never write measurements into the hashed, archived exports tree."""
+        if not self.export_base:
+            return True
+        base = os.path.realpath(self.export_base)
+        real = os.path.realpath(path)
+        if real == base or real.startswith(base + os.sep):
+            print(f"⚠️  refusing to write measurements under the exports tree: {path}",
+                  flush=True)
+            return False
+        return True
+
+    def run(self, name, fn, *args):
+        profiler = None
+        if name in self.profile:
+            import cProfile
+            profiler = cProfile.Profile()
+        if self._mark:
+            self._mark("begin", name)
+        wall0 = time.monotonic()
+        cpu0 = os.times()
+        status = "raised"
+        try:
+            result = profiler.runcall(fn, *args) if profiler else fn(*args)
+            status = "ok"
+            return result
+        finally:
+            cpu1 = os.times()
+            entry = {
+                "status": status,
+                "wall_s": round(time.monotonic() - wall0, 3),
+                "user_s": round(cpu1.user - cpu0.user, 3),
+                "sys_s": round(cpu1.system - cpu0.system, 3),
+                "max_rss_mib_so_far": round(_max_rss_mib(), 1),
+            }
+            self.stages[name] = entry
+            if self._mark:
+                self._mark("end", name, status=status, **_stage_details.get(name, {}))
+            print(f"⏱️  stage {name}: wall {entry['wall_s']:.1f}s user {entry['user_s']:.1f}s "
+                  f"sys {entry['sys_s']:.1f}s max_rss {entry['max_rss_mib_so_far']:.0f} MiB"
+                  + ("" if status == "ok" else f" ({status})"), flush=True)
+            if profiler is not None:
+                self._dump_profile(name, profiler)
+
+    def _dump_profile(self, name, profiler) -> None:
+        import pstats
+        if not self._outside_exports(self.profile_dir):
+            return
+        try:
+            os.makedirs(self.profile_dir, exist_ok=True)
+            stats_path = os.path.join(self.profile_dir, f"{name}.pstats")
+            profiler.dump_stats(stats_path)
+            text_path = os.path.join(self.profile_dir, f"{name}-top{PROFILE_TOP_N}.txt")
+            with open(text_path, "w", encoding="utf-8") as fh:
+                for key in ("cumulative", "tottime"):
+                    fh.write(f"=== {name}: top {PROFILE_TOP_N} by {key} ===\n")
+                    pstats.Stats(profiler, stream=fh).sort_stats(key).print_stats(PROFILE_TOP_N)
+            print(f"🔬 profile of {name} written: {stats_path}, {text_path}", flush=True)
+        except Exception as exc:  # measuring must never cost the export
+            print(f"⚠️  could not write the {name} profile: {type(exc).__name__}: {exc}",
+                  flush=True)
+
+    def write(self) -> None:
+        if not self._outside_exports(self.perf_dir):
+            return
+        try:
+            os.makedirs(self.perf_dir, exist_ok=True)
+            out_path = os.path.join(self.perf_dir, PERF_FILENAME)
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "schema_version": 1,
+                    "stages": self.stages,
+                    "details": _stage_details,
+                    "profiled": sorted(self.profile),
+                }, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            print(f"⏱️  stage timings written: {out_path}", flush=True)
+        except Exception as exc:  # measuring must never cost the export
+            print(f"⚠️  could not write stage timings: {type(exc).__name__}: {exc}", flush=True)
+
+
+def report_lost_titles(lost, by_stage, report_path) -> None:
+    """The named lost-title output, identical whichever point the run stopped at."""
+    print("\n❌ export incomplete — titles the run meant to write and did "
+          "not: " + "; ".join(
+              f"{stage} lost {n} ("
+              + ", ".join(f"{c}={k}" for c, k
+                          in count_failing_classes(by_stage[stage]).items())
+              + ")"
+              for stage, n in lost.items()))
+    print(f"   every lost title is named in {report_path} "
+          "under names.<class>")
+
+
 def main() -> int:
     workspace = os.environ.get('GITHUB_WORKSPACE', os.getcwd())
     proj_dir = os.path.join(workspace, 'Sefaria-Project')
@@ -1393,6 +1982,16 @@ def main() -> int:
     print(f"📁 Export base directory: {export_base}")
     print(f"📁 Current working directory: {os.getcwd()}")
 
+    output_base = os.path.join(workspace, "output")
+    recorder = StageRecorder(
+        os.environ.get(PERF_DIR_ENV, "").strip() or os.environ.get("PERF_DIR", "").strip()
+        or os.path.join(output_base, "performance"),
+        os.environ.get(PROFILE_DIR_ENV, "").strip() or os.path.join(output_base, "profile"),
+        profiled_stages(),
+        export_base=export_base,
+    )
+    continue_after_loss = env_flag(CONTINUE_AFTER_LOSS_ENV)
+
     import django
     django.setup()
 
@@ -1406,44 +2005,84 @@ def main() -> int:
     print(f"🪓 Restricting export_formats from {[f[0] for f in ex.export_formats]} -> ['json']")
     ex.export_formats = (('json', ex.make_json),)
 
+    merged_stats = versions_stats = links_stats = None
+    stage = None
+    lost = {}
+    stopped_early = False
     try:
         # First, and deliberately: seconds of work that prove the DB is
         # reachable and that Sefaria's author model still looks the way we
         # expect. Failing here costs nothing; failing after the merged /
         # versions / links exports costs hours of runner time for no artifact.
+        stage = "authors"
         print(f"\n{'='*60}\n▶️  Running authors export...\n{'='*60}")
-        run_authors_export()
+        recorder.run(stage, run_authors_export)
 
+        stage = "merged"
         print("\n" + "="*60)
         print("▶️  Running merged export (Hebrew + JSON only)")
         print("="*60)
-        merged_stats = run_merged_export_he_only(ex)
+        merged_stats = recorder.run(stage, run_merged_export_he_only, ex)
 
+        stage = "versions"
         print(f"\n{'='*60}\n▶️  Running versions export (multi-version titles, Hebrew + JSON only)\n{'='*60}")
-        versions_stats = run_versions_export_he_only(ex)
+        versions_stats = recorder.run(stage, run_versions_export_he_only, ex)
 
-        print(f"\n{'='*60}\n▶️  Running export_links (extended)...\n{'='*60}")
-        links_stats = run_links_export_extended()
-        print("✅ export_links (extended) completed")
+        # E21: merged/versions already know whether a title was lost, and
+        # nothing after them can make it good. The run used to spend ~9 more
+        # minutes on links/schemas/TOC before failing anyway (run
+        # 47136540548: links 434 s + schemas 61 s + TOC 1 s); stop here
+        # instead, with a report that says which stages never ran.
+        lost = count_write_failures(merged=merged_stats, versions=versions_stats)
+        stopped_early = bool(lost) and not continue_after_loss
+        if stopped_early:
+            print(f"\n❌ titles were lost (named below); not running "
+                  f"{', '.join(STAGES_AFTER_TEXTS)}. Set {CONTINUE_AFTER_LOSS_ENV}=1 "
+                  f"to run them anyway and collect every failure (the run still "
+                  f"exits 1).", flush=True)
+        else:
+            stage = "links"
+            print(f"\n{'='*60}\n▶️  Running export_links (extended)...\n{'='*60}")
+            links_stats = recorder.run(stage, run_links_export_extended)
+            print("✅ export_links (extended) completed")
 
-        for fn_name in ("export_schemas", "export_toc"):
-            print(f"\n{'='*60}\n▶️  Running {fn_name}...\n{'='*60}")
-            stage_started = time.monotonic()
-            getattr(ex, fn_name)()
-            print(f"✅ {fn_name} completed in "
-                  f"{format_duration(time.monotonic() - stage_started)}")
+            for stage, fn_name in (("schemas", "export_schemas"), ("toc", "export_toc")):
+                print(f"\n{'='*60}\n▶️  Running {fn_name}...\n{'='*60}")
+                stage_started = time.monotonic()
+                recorder.run(stage, getattr(ex, fn_name))
+                print(f"✅ {fn_name} completed in "
+                      f"{format_duration(time.monotonic() - stage_started)}")
+        stage = None
     except Exception as e:  # pragma: no cover
         print(f"❌ export step failed: {e}")
         traceback.print_exc()
+        # Whatever the finished stages already know (every lost title they
+        # named) still reaches the failure artifact, with the stage that
+        # raised and the ones that never started marked as such.
+        if merged_stats is not None or versions_stats is not None:
+            try:
+                not_run = EXPORT_STAGES[EXPORT_STAGES.index(stage) + 1:] if stage else ()
+                report_path = write_export_report(
+                    export_base,
+                    build_export_report(merged_stats, versions_stats, links_stats,
+                                        stages_not_run=not_run, stage_failed=stage),
+                )
+                print(f"🧾 Partial export report written: {report_path}")
+            except Exception as report_exc:
+                print(f"⚠️  could not write the partial export report: {report_exc}")
+        recorder.write()
         return 1
 
     # Collapse `json/<cat>/<book>/Hebrew/` -> `json/<cat>/<book>/` to match
     # the layout the SefariaSqlite generator expects.
     flatten_hebrew_dirs(export_base)
 
+    # On an early stop the report is still complete for what ran, and says
+    # outright which stages did not (no `links` section, no fake success).
     report_path = write_export_report(
         export_base,
-        build_export_report(merged_stats, versions_stats, links_stats),
+        build_export_report(merged_stats, versions_stats, links_stats,
+                            stages_not_run=STAGES_AFTER_TEXTS if stopped_early else ()),
     )
     print(f"🧾 Export report written: {report_path}")
 
@@ -1451,18 +2090,13 @@ def main() -> int:
     if os.path.isdir(export_base):
         list_dir_limited(export_base)
 
-    lost = count_write_failures(merged=merged_stats, versions=versions_stats)
+    recorder.write()
+
     if lost:
-        by_stage = {"merged": merged_stats, "versions": versions_stats}
-        print("\n❌ export incomplete — titles the run meant to write and did "
-              "not: " + "; ".join(
-                  f"{stage} lost {n} ("
-                  + ", ".join(f"{c}={k}" for c, k
-                              in count_failing_classes(by_stage[stage]).items())
-                  + ")"
-                  for stage, n in lost.items()))
-        print(f"   every lost title is named in {report_path} "
-              "under names.<class>")
+        # The same named output whether the run stopped early or, with
+        # CONTINUE_AFTER_LOSS, ran every stage first.
+        report_lost_titles(lost, {"merged": merged_stats, "versions": versions_stats},
+                           report_path)
         return 1
 
     print("\n✅ All exports completed successfully")

@@ -386,7 +386,8 @@ def is_version_blacklisted(book_en, book_he, ver_en, ver_he, global_keys, per_bo
     return False
 
 
-def diff_versions(old, new, new_titles, exports_dir, book_blocked, vbl):
+def diff_versions(old, new, new_titles, exports_dir, book_blocked, vbl,
+                  version_titles=read_version_titles):
     """Added per-version files not already excluded. Each: {book_en, book_he, version, exact}.
     Skips versions of blacklisted books and already-blacklisted versions."""
     old_recs, new_recs = version_records(old), version_records(new)
@@ -399,7 +400,7 @@ def diff_versions(old, new, new_titles, exports_dir, book_blocked, vbl):
         book_he = new_titles.get(book_en)
         if book_blocked(book_en):
             continue  # whole book never imported → its versions are irrelevant
-        ver, he_ver = read_version_titles(exports_dir, rec["path"])
+        ver, he_ver = version_titles(exports_dir, rec["path"])
         exact = ver is not None
         if not exact:
             ver = rec["filename"]  # best-effort fallback (warned above)
@@ -564,7 +565,7 @@ def _he(it, key="he"):
     return it.get(key) or it["en"]
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("old_manifest")
     ap.add_argument("new_manifest")
@@ -574,9 +575,11 @@ def main():
     ap.add_argument("--json", dest="json_out", default="",
                     help="also write a machine-readable diff for the forum step")
     ap.add_argument("--blacklist", default="",
-                    help="books_blacklist.txt; matching books are dropped from the output")
+                    help="books_blacklist.txt; matching books are dropped from the output "
+                         "(with --forum-md: from the forum outputs only)")
     ap.add_argument("--authors-blacklist", dest="authors_blacklist", default="",
-                    help="authors_blacklist.txt; books by a matching author are dropped")
+                    help="authors_blacklist.txt; books by a matching author are dropped "
+                         "(with --forum-md: from the forum outputs only)")
     ap.add_argument("--titles", default="",
                     help="current release titles.json (English->Hebrew)")
     ap.add_argument("--prev-titles", dest="prev_titles", default="",
@@ -584,22 +587,85 @@ def main():
     ap.add_argument("--exports-dir", dest="exports_dir", default="",
                     help="exports dir; read to resolve exact versionTitle for new versions")
     ap.add_argument("--versions-blacklist", dest="versions_blacklist", default="",
-                    help="black_versions.txt; already-listed versions are dropped from the output")
+                    help="black_versions.txt; already-listed versions are dropped from the output "
+                         "(with --forum-md: from the forum outputs only)")
     ap.add_argument("--short-md", dest="short_md", default="",
                     help="also write a summary-only Markdown file (counts, no per-book lists) "
                          "for use as the GitHub release body")
-    args = ap.parse_args()
+    # One process, two outputs: out_md/--json become the UNFILTERED machine
+    # changelog, exactly as a run without any blacklist would write them, and
+    # the --forum-* files are the display copy that the blacklists filter.
+    ap.add_argument("--forum-md", dest="forum_md", default="",
+                    help="also write the blacklist-filtered display changelog here; the "
+                         "blacklists then apply to the --forum-* outputs only")
+    ap.add_argument("--forum-json", dest="forum_json", default="",
+                    help="with --forum-md: the filtered machine-readable diff for the forum")
+    ap.add_argument("--forum-short-md", dest="forum_short_md", default="",
+                    help="with --forum-md: the summary-only release body of the display copy")
+    return ap
 
+
+# Everything both runs read: the manifests, the titles maps and the book
+# records.  Nothing here is mutated by a run (each run computes its own diff
+# and blacklist state), so sharing it cannot leak forum filtering into the
+# machine output.
+Inputs = namedtuple("Inputs", "old new new_titles old_titles old_recs new_recs version_titles")
+
+
+def load_inputs(args):
     old = load_manifest(args.old_manifest)
     new = load_manifest(args.new_manifest)
     if not new:
         print("❌ New manifest is empty — nothing to diff", file=sys.stderr)
-        return 1
+        return None
 
     new_titles = load_title_map(args.titles)
     old_titles = load_title_map(args.prev_titles)
 
     old_recs, new_recs = book_records(old), book_records(new)
+    seen = {}
+
+    def version_titles(exports_dir, manifest_path):
+        key = (exports_dir, manifest_path)
+        if key not in seen:
+            seen[key] = read_version_titles(exports_dir, manifest_path)
+        return seen[key]
+
+    return Inputs(old, new, new_titles, old_titles, old_recs, new_recs, version_titles)
+
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    forum_only = ("forum_json", "forum_short_md")
+    if not args.forum_md and any(getattr(args, name) for name in forum_only):
+        ap.error("--forum-json/--forum-short-md require --forum-md")
+    if args.forum_md and args.short_md:
+        ap.error("with --forum-md the release body is --forum-short-md (--short-md is ambiguous)")
+
+    inputs = load_inputs(args)
+    if inputs is None:
+        return 1
+    if not args.forum_md:
+        return generate(args, inputs)
+
+    unfiltered = argparse.Namespace(**{
+        **vars(args), "blacklist": "", "authors_blacklist": "", "versions_blacklist": "", "short_md": "",
+    })
+    code = generate(unfiltered, inputs)
+    if code:
+        return code
+    display = argparse.Namespace(**{
+        **vars(args), "out_md": args.forum_md, "json_out": args.forum_json, "short_md": args.forum_short_md,
+    })
+    return generate(display, inputs)
+
+
+def generate(args, inputs):
+    old, new = inputs.old, inputs.new
+    new_titles, old_titles = inputs.new_titles, inputs.old_titles
+    old_recs, new_recs = inputs.old_recs, inputs.new_recs
+
     bl = Blacklists(args.blacklist, args.authors_blacklist)
     identities = None
     if bl and args.exports_dir and os.path.isdir(os.path.join(args.exports_dir, "schemas")):
@@ -637,6 +703,7 @@ def main():
     new_versions = diff_versions(
         old, new, new_titles, args.exports_dir,
         lambda en: bool(bl) and excluded(bl, current, en), versions_blacklist,
+        inputs.version_titles,
     ) if old else []
     if identities and (skipped := identities.not_imported()):
         print(f"::warning::{len(skipped)} book(s) SeforimLibrary would not import (no usable "

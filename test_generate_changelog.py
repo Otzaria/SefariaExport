@@ -5,14 +5,19 @@ and author blacklists), and must still announce a book that escaped the blacklis
 because Sefaria renamed or moved it.  The machine run must stay unfiltered.
 """
 import contextlib
+import hashlib
 import io
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import generate_changelog as gc
+import issue8_baseline
 
 
 def sha(n):
@@ -297,6 +302,234 @@ class NormalizationTest(unittest.TestCase):
         self.assertEqual("תלמוד בבלי/ראשונים/חי״ד",
                          gc.normalize_path_entry("/תלמוד/בבלי/ ראשונים //חי\"ד"))
         self.assertEqual("תלמוד ירושלמי/א", gc.book_path(["תלמוד", "ירושלמי"], "א"))
+
+
+class CombinedRunTest(unittest.TestCase):
+    """--forum-md: one process, unfiltered machine copy + filtered display copy."""
+
+    def test_machine_outputs_equal_a_separate_unfiltered_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            f = Fixture(directory)
+            f.book("old", "Musar", "Kav HaYashar", "קב הישר", 2)
+            f.book("new", "Musar", "Kav HaYashar", "ספר קב הישר", 3)
+            f.schema("Kav HaYashar", "ספר קב הישר", ["מוסר"])
+            f.book("new", "Musar", "Blocked", "חסום", 4)
+            f.schema("Blocked", "חסום", ["מוסר"])
+            f.blacklist("books.txt", "חסום")
+            root = Path(directory)
+            for name, data in (("old.txt", f.old), ("new.txt", f.new)):
+                (root / name).write_text("".join(f"{v}  {k}\n" for k, v in sorted(data.items())), encoding="utf-8")
+            (root / "titles.json").write_text(json.dumps(f.new_titles, ensure_ascii=False), encoding="utf-8")
+            (root / "prev.json").write_text(json.dumps(f.old_titles, ensure_ascii=False), encoding="utf-8")
+            common = [str(root / "old.txt"), str(root / "new.txt")]
+            tail = ["--new-tag", "n", "--old-tag", "o", "--titles", str(root / "titles.json"),
+                    "--prev-titles", str(root / "prev.json"), "--exports-dir", str(f.exports)]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(0, gc.main(common + [str(root / "single.md"), "--json", str(root / "single.json")] + tail))
+                self.assertEqual(0, gc.main(common + [str(root / "display-single.md"), "--json",
+                                                      str(root / "display-single.json"), "--short-md",
+                                                      str(root / "notes-single.md"), "--blacklist",
+                                                      str(root / "books.txt")] + tail))
+                self.assertEqual(0, gc.main(common + [str(root / "machine.md"), "--json", str(root / "machine.json"),
+                                                      "--forum-md", str(root / "display.md"), "--forum-json",
+                                                      str(root / "display.json"), "--forum-short-md",
+                                                      str(root / "notes.md"), "--blacklist",
+                                                      str(root / "books.txt")] + tail))
+            for single, combined in (("single.md", "machine.md"), ("single.json", "machine.json"),
+                                     ("display-single.md", "display.md"), ("display-single.json", "display.json"),
+                                     ("notes-single.md", "notes.md")):
+                self.assertEqual((root / single).read_bytes(), (root / combined).read_bytes(), combined)
+            machine = json.loads((root / "machine.json").read_text(encoding="utf-8"))
+            self.assertIn("Blocked", [b["en"] for b in machine["books"]["added"]])
+            self.assertNotIn("previously_blocked", machine["books"])
+
+    def test_ambiguous_flag_combinations_are_rejected(self):
+        for extra in (["--forum-json", "x"], ["--forum-short-md", "x"],
+                      ["--forum-md", "x", "--short-md", "y"]):
+            with self.subTest(extra), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    gc.main(["a", "b", "c", "--new-tag", "n", *extra])
+
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import os, shutil, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_GH_LOG"], "a") as log:
+    log.write(" ".join(args) + "\n")
+if args[:2] != ["release", "download"]:
+    sys.exit(3)
+tag, patterns, output, directory, i = args[2], [], None, None, 3
+while i < len(args):
+    if args[i] in ("-p", "--pattern"):
+        patterns.append(args[i + 1])
+    elif args[i] in ("-O", "--output"):
+        output = args[i + 1]
+    elif args[i] in ("-D", "--dir"):
+        directory = args[i + 1]
+    else:
+        sys.exit(3)
+    i += 2
+source = os.path.join(os.environ["FAKE_GH_ASSETS"], tag)
+found = [p for p in patterns if os.path.isfile(os.path.join(source, p))]
+if not found:
+    sys.exit(1)
+for pattern in found:
+    shutil.copyfile(os.path.join(source, pattern), output or os.path.join(directory, pattern))
+'''
+
+SCRIPT_FILES = ("22_generate_changelog.sh", "generate_changelog.py", "release_contract.py")
+
+
+class StageDifferentialTest(unittest.TestCase):
+    """The whole changelog stage, old (two runs, two downloads) vs new, byte for byte."""
+
+    PREV_TAG = "2026-11-26_17-15-45846886986-1"
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.baseline = self.root / "baseline"
+        self.baseline.mkdir()
+        for name in SCRIPT_FILES:
+            issue8_baseline.write_baseline(name, self.baseline)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(FAKE_GH)
+        (bin_dir / "gh").chmod(0o755)
+        self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+
+    def corpus(self, name):
+        """A rich current export and previous release: every change class at once."""
+        f = Fixture(self.root / name)
+        for side in ("old", "new"):
+            f.book(side, "Tanakh/Torah", "Genesis", "בראשית", 1)
+        f.schema("Genesis", "בראשית", ["תנ\"ך", "תורה"])
+        f.book("old", "Musar", "Kav HaYashar", "קב הישר", 2)               # he-rename out of the blacklist
+        f.book("new", "Musar", "Kav HaYashar", "ספר קב הישר", 2)
+        f.schema("Kav HaYashar", "ספר קב הישר", ["מוסר"])
+        f.book("old", "Musar", "Old English", "שם", 3)                     # en-rename (same sha)
+        f.book("new", "Musar", "New English", "שם", 3)
+        f.schema("New English", "שם", ["מוסר"])
+        f.book("old", "Halakhah", "Mover", "נע", 4)                        # move + content change
+        f.book("new", "Halakhah/Later", "Mover", "נע", 5)
+        f.schema("Mover", "נע", ["הלכה", "אחרונים"])
+        f.book("old", "Musar", "Changed", "משתנה", 6)                      # content change
+        f.book("new", "Musar", "Changed", "משתנה", 7)
+        f.schema("Changed", "משתנה", ["מוסר"])
+        f.book("old", "Musar", "Gone", "נעלם", 8)                          # removed
+        f.book("new", "Musar", "Fresh", "חדש", 9)                          # added
+        f.schema("Fresh", "חדש", ["מוסר"], [{"he": "שמעון לוי", "slug": "c"}])
+        f.book("new", "Musar", "Blocked", "חסום", 10)                      # added, title-blacklisted
+        f.schema("Blocked", "חסום", ["מוסר"])
+        f.book("new", "Musar", "By Author", "מחבר", 11)                    # added, author-blacklisted
+        f.schema("By Author", "מחבר", ["מוסר"], [{"he": "יוסף כהן", "slug": "b"}])
+        f.book("new", "Talmud/Bavli", "Chiddushim", "חידושים", 12)         # added, path-blacklisted
+        f.schema("Chiddushim", "חידושים", ["תלמוד", "בבלי", "ראשונים"])
+        f.book("new", "Musar", "No Schema", "בלי", 13)                      # not importable
+        f.version("Musar", "Fresh", "Some Edition", "Some Edition")
+        f.version("Musar", "Fresh", "Black Edition", "Black Edition")
+        f.version("Musar", "Changed", "Unreadable", "x")
+        (f.exports / "json" / "Musar" / "Changed" / "Unreadable.json").write_text("{", encoding="utf-8")
+        f.authors_json([{"slug": "b", "titles": [{"lang": "he", "text": "הרב יוסף כהן"}]}])
+        lists = {
+            "books_blacklist.txt": "\ufeff# comment\nחסום\n\\תלמוד\\בבלי\\ראשונים\\חידושים\nקב הישר\n",
+            "authors_blacklist.txt": "הרב יוסף כהן\n",
+            "black_versions.txt": "Black Edition\nFresh | Other\n",
+        }
+        for list_name, text in lists.items():
+            (f.root / list_name).write_text(text, encoding="utf-8")
+        return f
+
+    def prepare(self, workdir, source_dir, f, previous):
+        workdir.mkdir()
+        for name in SCRIPT_FILES:
+            shutil.copy2(source_dir / name, workdir / name)
+        write_manifest = lambda path, data: path.write_text(
+            "".join(f"{v}  {k}\n" for k, v in sorted(data.items())), encoding="utf-8")
+        write_manifest(workdir / "manifest.txt", f.new)
+        (workdir / "titles.json").write_text(json.dumps(f.new_titles, ensure_ascii=False), encoding="utf-8")
+        shutil.copytree(f.exports, workdir / "exports")
+        assets = self.root / f"assets-{workdir.name}" / self.PREV_TAG
+        assets.mkdir(parents=True)
+        if previous:
+            write_manifest(assets / "manifest.txt", f.old)
+            (assets / "titles.json").write_text(json.dumps(f.old_titles, ensure_ascii=False), encoding="utf-8")
+            describe = lambda path: {"name": path.name, "size": path.stat().st_size,
+                                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            (workdir / "previous-release").mkdir()
+            (workdir / "previous-release" / "release_metadata.json").write_text(json.dumps(
+                {"manifest": describe(assets / "manifest.txt"), "titles": describe(assets / "titles.json")}))
+        return assets.parent
+
+    def run_stage(self, workdir, assets, f, previous, lists_available, exports=True):
+        log = workdir.parent / f"{workdir.name}.gh.log"
+        url = lambda name: (f.root / name).as_uri() if lists_available else (f.root / "missing" / name).as_uri()
+        env = {
+            **os.environ, "PATH": self.path, "FAKE_GH_LOG": str(log), "FAKE_GH_ASSETS": str(assets),
+            "GITHUB_WORKSPACE": str(workdir), "TS_STAMP": "2026-12-03_17-18-47136540548-1",
+            "PREVIOUS_TAG": self.PREV_TAG if previous else "",
+            "BOOKS_BLACKLIST_URL": url("books_blacklist.txt"),
+            "AUTHORS_BLACKLIST_URL": url("authors_blacklist.txt"),
+            "VERSIONS_BLACKLIST_URL": url("black_versions.txt"),
+        }
+        if not exports:
+            env["SEFARIA_EXPORT_PATH"] = str(workdir / "no-exports")
+        completed = subprocess.run(["bash", str(workdir / "22_generate_changelog.sh")], cwd=workdir, env=env,
+                                   capture_output=True, text=True)
+        outputs = {}
+        for path in sorted(workdir.rglob("*")):
+            relative = path.relative_to(workdir).as_posix()
+            if path.is_file() and relative not in SCRIPT_FILES and "__pycache__" not in relative \
+                    and not relative.startswith("exports/"):
+                outputs[relative] = path.read_bytes()
+        calls = log.read_text().splitlines() if log.exists() else []
+        return completed.returncode, outputs, calls, completed.stdout + completed.stderr
+
+    def test_every_output_file_is_byte_identical_to_the_two_run_stage(self):
+        here = Path(__file__).resolve().parent
+        scenarios = [
+            ("previous-with-lists", True, True, True),
+            ("previous-lists-unreachable", True, False, True),
+            ("initial-with-lists", False, True, True),
+            ("initial-no-lists", False, False, True),
+            ("previous-no-exports", True, True, False),
+        ]
+        machine = {}
+        for name, previous, lists_available, exports in scenarios:
+            with self.subTest(name):
+                f = self.corpus(name)
+                old_dir, new_dir = self.root / f"{name}-old", self.root / f"{name}-new"
+                old_assets = self.prepare(old_dir, self.baseline, f, previous)
+                new_assets = self.prepare(new_dir, here, f, previous)
+                old = self.run_stage(old_dir, old_assets, f, previous, lists_available, exports)
+                new = self.run_stage(new_dir, new_assets, f, previous, lists_available, exports)
+                self.assertEqual(0, old[0], old[3])
+                self.assertEqual(0, new[0], new[3])
+                self.assertEqual(sorted(old[1]), sorted(new[1]))
+                for output in old[1]:
+                    self.assertEqual(old[1][output], new[1][output], f"{name}: {output}")
+                for required in ("changelog_diff.json", "CHANGELOG.machine.md", "forum_changelog_diff.json",
+                                 "CHANGELOG.md", "RELEASE_NOTES.md"):
+                    self.assertIn(required, new[1])
+                self.assertEqual(2 if previous else 0, len(old[2]))
+                self.assertEqual(1 if previous else 0, len(new[2]))
+                if previous and exports:
+                    machine[lists_available] = (new[1]["changelog_diff.json"], new[1]["CHANGELOG.machine.md"])
+                    if lists_available:
+                        # The display copy really was filtered in this scenario.
+                        self.assertNotEqual(new[1]["changelog_diff.json"], new[1]["forum_changelog_diff.json"])
+        # A blacklist fetch failure does not change a single machine byte.
+        self.assertEqual(machine[True], machine[False])
+
+    def test_previous_asset_missing_from_the_release_still_fails(self):
+        f = self.corpus("missing-asset")
+        workdir = self.root / "missing-asset-new"
+        assets = self.prepare(workdir, Path(__file__).resolve().parent, f, True)
+        (assets / self.PREV_TAG / "titles.json").unlink()
+        code, _, _, output = self.run_stage(workdir, assets, f, True, True)
+        self.assertNotEqual(0, code)
+        self.assertIn("not a regular file", output)
 
 
 if __name__ == "__main__":

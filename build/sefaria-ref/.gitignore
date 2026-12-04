@@ -1,0 +1,4 @@
+# Filled by resolve_sefaria_project_ref.sh before an image build; never committed.
+# The directory itself stays tracked so the Dockerfile COPY always matches.
+*
+!.gitignore

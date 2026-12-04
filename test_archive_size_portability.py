@@ -222,8 +222,10 @@ class GnuPathIsUnchangedTest(unittest.TestCase):
             ).stdout.split("\t")[0]
             lines = result.stdout.splitlines()
             self.assertEqual("📊 Found 3 files in exports/", lines[0])
+            # The level and geometry are env-tunable (test_archive_build.py
+            # covers them); this test only owns the size printed before them.
             self.assertIn(
-                "📦 Compressing 3 files (%s) from exports/ at zstd -19, "
+                "📦 Compressing 3 files (%s) from exports/ at zstd -"
                 % _numfmt(expected_bytes),
                 lines[1],
             )
@@ -301,11 +303,11 @@ class BsdFallbackTest(unittest.TestCase):
             self.assertEqual(0, bsd.returncode, bsd.stderr)
 
             # The input tree, and therefore the archive, is byte-identical across
-            # the two runs; only the wall clock may differ.
-            elapsed = re.compile(r" in \d+s$", re.M)
+            # the two runs; only the wall clock and the CPU seconds may differ.
+            elapsed = re.compile(r" in \d+s$|wall \d+s, CPU user \d+s sys \d+s$", re.M)
             self.assertEqual(
-                elapsed.sub(" in Ns", gnu.stdout),
-                elapsed.sub(" in Ns", bsd.stdout),
+                elapsed.sub("<time>", gnu.stdout),
+                elapsed.sub("<time>", bsd.stdout),
             )
             self.assertRegex(bsd.stdout, r"\(\d+(\.\d)?(B|KiB|MiB|GiB)\) from exports/")
             self.assertRegex(bsd.stdout, r"— \d+(\.\d)?(B|KiB|MiB|GiB) \(")

@@ -140,12 +140,26 @@ class FakeLinks:
     def estimated_document_count(self):
         return len(self._docs)
 
-    def find(self):
-        docs = self._docs
+    def find(self, filter=None, projection=None, sort=None):
+        """The exporter's cursor: projected like mongod, sorted on refs.0."""
+        assert not filter, filter
+        assert sort in (None, [("refs.0", 1)]), sort
+        docs = sorted(self._docs, key=lambda d: d["refs"][0])
+        if projection:
+            keep = {k for k, v in projection.items() if v}
+            if projection.get("_id", 1):
+                keep.add("_id")
+            docs = [{k: v for k, v in d.items() if k in keep} for d in docs]
 
         class Cursor:
-            def sort(self, spec):
-                return iter(sorted(docs, key=lambda d: d["refs"][0]))
+            def __iter__(self):
+                return iter(docs)
+
+            def batch_size(self, n):
+                return self
+
+            def close(self):
+                pass
 
         return Cursor()
 

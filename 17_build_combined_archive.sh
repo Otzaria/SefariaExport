@@ -127,23 +127,182 @@ else
 fi
 
 # Archive all the contents of the exports directory.
-# -19 --long=27 is nearly the same ratio as --ultra -22 but 5-10× faster; the
-# level and window stay put because two downstream jobs download this asset.
+#
+# Level: -16, chosen on the real corpus (issue #8, E03).  Measured on the
+# 2026-12-03 export (16,568 files, 5,124,761,600-byte tar) on an Apple M4 with
+# zstd 1.5.7, -T4, every candidate fed the identical deterministic tar stream
+# (see the tar section below).  The Mac was shared with other heavy jobs, so
+# wall seconds there are noise.  Cost relative to -19 is given as a range:
+# instructions retired (`/usr/bin/time -l`; load cannot change it) at one end,
+# CPU seconds / cycles at the other; the runner projection scales the 761 s
+# that -19 took in run 47136540548 (4 vCPU) by it:
+#
+#   level  bytes (1.5.7)  vs -19   cost vs -19  runner projection
+#   -19    989,003,787    -        1            761 s
+#   -18    1,004,888,437  +1.61%   0.68-0.76    ~515-575 s
+#   -16    1,031,979,641  +4.35%   0.38-0.50    ~285-380 s
+#   -13    1,101,878,975  +11.41%  0.13-0.18    ~95-140 s
+#   -10    1,132,080,059  +14.47%  0.04-0.09    ~30-65 s, plus a serial floor
+#                                               (tar + long-distance matching)
+#                                               this Mac could not isolate
+#   -3     1,254,655,825  +26.86%  0.01         I/O-bound
+#
+# Absolute bytes depend on the zstd release: the runner's 1.5.5 wrote
+# 1,003,596,125 bytes for the old stream at -19, the Mac's 1.5.7 writes
+# 990,828,023 for the very same tar (-1.27%), so compare ratios, not sizes.
+# Sorting the stream (below) is worth -0.18% at -19 and -0.15% at -10/-12.
+#
+# Why -16 (the maintainer's decision on the PR for issue #8): on the runner it
+# took 357-425 s where -18 took 532-721 s and master's -19 701-1,078 s, i.e.
+# ~7 minutes off the job's biggest step per cycle, for +2.8% bytes against
+# master's 1.5.5 at -19 (~27 MB more per release; ~4.4 s across the upload, the
+# two GitHub-hosted downloads (read-back, sync-manual-links) and the
+# self-hosted SeforimLibrary download at an assumed 100 Mbit/s).  Every byte is
+# downloaded every cycle and kept forever on an immutable release, so the
+# level stays an env knob: SEFARIA_ZSTD_LEVEL=18 gives +0.13% bytes vs master
+# for ~3-4 minutes more, -10 another ~4 minutes less for +143 MB.
+#
+# Where -19 spends its time: links/*.csv are 15% of the input and 3% of the
+# output but 31% of the instructions (763 MB -> 33.8 MB for 3.61e12 instructions
+# at -19, 40.0 MB for 0.79e12 at -16, 43.7 MB for 0.09e12 at -10);
+# textimages/ (PNG/JPEG, 463 MB) shrink by 1.2% at -19 for 2.5% of the
+# instructions.  One stream gets one level, and storing them differently would
+# change the archive's frame layout, a consumer contract — so it stays one stream.
+# Decompression is level-blind: 3.2-3.5e10 instructions (a few seconds,
+# single-threaded, for the whole 4.8 GiB) at every level from -19 down to -10.
+#
+# --long=27: a 128 MiB window finds the repetition between books; without it -19
+# costs +5.6% bytes (measured on a 512 MiB slice of the same tar).
 # -B16M --zstd=ovlog=6 shrinks the compression jobs — zstd's default here is
 # 64 MiB jobs at full overlap (ovlog=9), so every worker re-chews a whole job's
 # worth of context.  Measured at -19/-T4 on two synthetic export corpora
-# (105 MiB and 202 MiB): 1.4-1.8× faster for +0.8-1.6% bytes.  -B4M is a further
-# ~15% faster but costs +2.2-4.7%, i.e. roughly 3× the bytes for a couple of
-# seconds — and this asset is downloaded by two jobs every cycle and then kept
-# forever on an immutable release, so the seconds are noise where the megabytes
-# are not.  Pinning the geometry also stops the bytes drifting between zstd
-# releases instead of inheriting a default that moves under us.
+# (105 MiB and 202 MiB): 1.4-1.8× faster for +0.8-1.6% bytes; on the real
+# 512 MiB slice -B32M saves only 0.4% and -B8M costs 0.7%.  Pinning the
+# geometry also stops the bytes drifting between zstd releases instead of
+# inheriting a default that moves under us.
 # --no-progress replaces -v: zstd still prints its one-line summary, without the
 # 4,009 progress lines that -v emitted (13% of the entire job log).
+#
+# Every knob can be overridden from the environment so the benchmark workflow
+# can A/B a setting on the real runner without editing this file; an empty
+# value means "the default".  Each one is validated before any work starts:
+#   SEFARIA_ZSTD_LEVEL  1..19                      (default 16)
+#   SEFARIA_ZSTD_LONG   0 (no --long) or 10..27   (default 27)
+#   SEFARIA_ZSTD_JOB    -B job size, e.g. 16M      (default 16M)
+#   SEFARIA_ZSTD_OVLOG  0..9                      (default 6)
+# The window is capped at 27 because that is the largest window a zstd decoder
+# accepts WITHOUT being told otherwise (ZSTD_WINDOWLOG_LIMIT_DEFAULT = 27), and
+# no consumer of this asset tells it otherwise: otzaria-library's
+# sync-manual-links.yml runs `tar --zstd -xf`, SeforimLibrary's
+# manual-generate-release.yml and delta-real-diff-test.yml run
+# `tar --use-compress-program=unzstd -xf`, and SeforimLibrary's
+# SefariaExportFetcher reads it through zstd-jni's ZstdInputStream — none passes
+# --long or --memory.  --long=28 would make every one of them fail with "Frame
+# requires too much memory for decoding".  Levels 20-22 need --ultra; they are
+# not offered because -19 is already the most expensive point measured above.
+uint_in_range() {  # <value> <min> <max>
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "${#1}" -le 3 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+ZSTD_LEVEL="${SEFARIA_ZSTD_LEVEL:-16}"
+ZSTD_LONG="${SEFARIA_ZSTD_LONG:-27}"
+ZSTD_JOB="${SEFARIA_ZSTD_JOB:-16M}"
+ZSTD_OVLOG="${SEFARIA_ZSTD_OVLOG:-6}"
+if ! uint_in_range "${ZSTD_LEVEL}" 1 19; then
+  echo "❌ SEFARIA_ZSTD_LEVEL must be an integer 1..19, got '${ZSTD_LEVEL}'" >&2
+  exit 1
+fi
+if [ "${ZSTD_LONG}" != "0" ] && ! uint_in_range "${ZSTD_LONG}" 10 27; then
+  echo "❌ SEFARIA_ZSTD_LONG must be 0 or 10..27, got '${ZSTD_LONG}': consumers decode with zstd's default 2^27 window limit" >&2
+  exit 1
+fi
+case "${ZSTD_JOB}" in
+  [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9]M|[1-9][0-9]M|[1-9][0-9][0-9]M) ;;
+  *)
+    echo "❌ SEFARIA_ZSTD_JOB must be a positive size like 16M, got '${ZSTD_JOB}'" >&2
+    exit 1
+    ;;
+esac
+if ! uint_in_range "${ZSTD_OVLOG}" 0 9; then
+  echo "❌ SEFARIA_ZSTD_OVLOG must be an integer 0..9, got '${ZSTD_OVLOG}'" >&2
+  exit 1
+fi
+ZSTD_FLAGS=("-${ZSTD_LEVEL}")
+if [ "${ZSTD_LONG}" != "0" ]; then
+  ZSTD_FLAGS+=("--long=${ZSTD_LONG}")
+fi
+ZSTD_FLAGS+=("-B${ZSTD_JOB}" "--zstd=ovlog=${ZSTD_OVLOG}")
+
+# A deterministic tar stream (issue #8, E13).  A plain `tar -cf - -C exports .`
+# records entries in readdir order (ext4 hash order on the runner, so it moves
+# with the directory's history, not with its content) and stamps every entry
+# with the export's own wall-clock mtime, so two exports of the same snapshot
+# could never produce the same archive bytes.  GNU tar can pin all of it:
+#   --sort=name       entries in byte order (strcmp; locale-independent), per directory
+#   --format=gnu      the format ubuntu's GNU tar already writes by default (the
+#                     2026-12-03 asset is 'ustar  ' + ././@LongLink headers), pinned
+#                     rather than inherited
+#   --mtime           one fixed instant for every entry: 2000-01-01T00:00:00Z, which
+#                     is after 1980 in every timezone, so nothing that later zips
+#                     extracted files can trip over a pre-DOS date
+#   --owner/--group   root:0 — exactly what the containerised run writes today
+#                     (all 24,027 members of the 2026-12-03 asset are root/root 0/0)
+# Modes are deliberately NOT rewritten: they are already a function of the code
+# (the image's umask gives 0644 files / 0755 directories, and 16a's
+# write-to-temp-then-rename gives its 1,894 textimages/ files plus
+# metadata/textimages_report.json 0600), and a --mode would change what
+# consumers extract.  Names ("./json/…"), file bytes and modes extract
+# identically to the old stream; only member order and the recorded mtime
+# change.  Consumers only extract, and none reads member order or mtimes.
+#
+# BSD tar (macOS's /usr/bin/tar) has no --sort, so this probes `tar` and then
+# Homebrew's `gtar` by *running* them with exactly these flags on a one-entry
+# archive (--no-recursion: no tree walk).  On Linux the deterministic stream is
+# mandatory — the release image is ubuntu with GNU tar 1.35 — so a tar that
+# cannot do it stops the run instead of quietly shipping a non-reproducible
+# archive.  Elsewhere (a documented local macOS run without gtar) the plain
+# stream is still a perfectly valid archive, so it warns and carries on.
+TAR_DETERMINISTIC_FLAGS=(
+  --sort=name
+  --format=gnu
+  --mtime=@946684800
+  --owner=root:0
+  --group=root:0
+)
+TAR_BIN=""
+for candidate in tar gtar; do
+  if "${candidate}" "${TAR_DETERMINISTIC_FLAGS[@]}" --no-recursion -cf /dev/null -C exports . >/dev/null 2>&1; then
+    TAR_BIN="${candidate}"
+    break
+  fi
+done
+if [ -n "${TAR_BIN}" ]; then
+  TAR_CMD=("${TAR_BIN}" "${TAR_DETERMINISTIC_FLAGS[@]}")
+  TAR_LABEL="deterministic ${TAR_BIN}"
+elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ]; then
+  echo "❌ Neither 'tar' nor 'gtar' accepts ${TAR_DETERMINISTIC_FLAGS[*]} — GNU tar with these options is required on Linux for a reproducible archive" >&2
+  exit 1
+else
+  echo "⚠️ No GNU tar (tar/gtar with --sort=name): building a valid but NON-deterministic archive (readdir order, real mtimes/owners)" >&2
+  TAR_CMD=(tar)
+  TAR_LABEL="plain tar"
+fi
+
 EXPORT_BYTES=$(dir_size_bytes exports)
-echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) from exports/ at zstd -19, ${WORKERS_LABEL} workers..."
+echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) from exports/ at zstd ${ZSTD_FLAGS[*]}, ${WORKERS_LABEL} workers, ${TAR_LABEL}..."
+# bash's `time` keyword reports the pipeline's own wall and CPU (user+sys of
+# tar and every zstd thread) — logged so a runner A/B can compare CPU, not only
+# a wall time a noisy neighbour can skew.  Its report goes to the group's
+# stderr, redirected to stdout so it lands in order with the lines around it;
+# tar's and zstd's own stderr stay on stderr through fd 3.
+TIMEFORMAT='⏱️ tar | zstd: wall %0Rs, CPU user %0Us sys %0Ss'
 SECONDS=0
-tar -cf - -C exports . | zstd -19 --long=27 -B16M --zstd=ovlog=6 -T"${WORKERS}" --no-progress -o "${COMBINED}"
+{
+  time "${TAR_CMD[@]}" -cf - -C exports . 2>&3 |
+    zstd "${ZSTD_FLAGS[@]}" -T"${WORKERS}" --no-progress -o "${COMBINED}" 2>&3
+} 3>&2 2>&1
 ELAPSED=${SECONDS}
 
 ARCHIVE_BYTES=$(file_size_bytes "${COMBINED}")

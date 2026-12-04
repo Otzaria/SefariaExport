@@ -42,8 +42,10 @@ if [ -n "$PREV_TAG" ]; then
   PREV_ASSETS="$WORKDIR/previous-assets"
   rm -rf "$PREV_ASSETS"
   mkdir -p "$PREV_ASSETS"
-  gh release download "$PREV_TAG" -p manifest.txt -O "$PREV_ASSETS/manifest.txt"
-  gh release download "$PREV_TAG" -p titles.json -O "$PREV_ASSETS/titles.json"
+  # One release lookup for both assets (two -p patterns) instead of one per
+  # asset.  A pattern that matches nothing leaves its file missing, and the
+  # contract check below then fails on it, exactly like a failed download.
+  gh release download "$PREV_TAG" -p manifest.txt -p titles.json -D "$PREV_ASSETS"
   PYTHONPATH="$WORKDIR" python3 - "$WORKDIR/previous-release/release_metadata.json" "$PREV_ASSETS/manifest.txt" "$PREV_ASSETS/titles.json" <<'PY'
 import json
 import sys
@@ -103,14 +105,6 @@ EXPORTS_DIR="${SEFARIA_EXPORT_PATH:-$WORKDIR/exports}"
 CHANGELOG="$WORKDIR/CHANGELOG.md"
 DIFF_JSON="$WORKDIR/changelog_diff.json"
 MACHINE_MD="$WORKDIR/CHANGELOG.machine.md"
-MACHINE_ARGS=( --new-tag "$TAG" --json "$DIFF_JSON" )
-[ -n "$PREV_TAG" ] && MACHINE_ARGS+=( --old-tag "$PREV_TAG" )
-[ -n "$NEW_TITLES" ] && MACHINE_ARGS+=( --titles "$NEW_TITLES" )
-[ -s "$OLD_TITLES" ] && MACHINE_ARGS+=( --prev-titles "$OLD_TITLES" )
-[ -d "$EXPORTS_DIR" ] && MACHINE_ARGS+=( --exports-dir "$EXPORTS_DIR" )
-python3 "$WORKDIR/generate_changelog.py" \
-  "$OLD_MANIFEST" "$NEW_MANIFEST" "$MACHINE_MD" "${MACHINE_ARGS[@]}"
-
 # A separately generated display copy may be filtered.  It is never consumed
 # by sync-manual-links and is not referenced from release_metadata.json.
 FORUM_JSON="$WORKDIR/forum_changelog_diff.json"
@@ -119,16 +113,22 @@ FORUM_JSON="$WORKDIR/forum_changelog_diff.json"
 # deliberately NOT a release asset — CHANGELOG.md already ships the full
 # display copy under the release contract.
 RELEASE_NOTES="$WORKDIR/RELEASE_NOTES.md"
-FORUM_ARGS=( --new-tag "$TAG" --json "$FORUM_JSON" --short-md "$RELEASE_NOTES" )
-[ -n "$PREV_TAG" ] && FORUM_ARGS+=( --old-tag "$PREV_TAG" )
-[ -n "$NEW_TITLES" ] && FORUM_ARGS+=( --titles "$NEW_TITLES" )
-[ -s "$OLD_TITLES" ] && FORUM_ARGS+=( --prev-titles "$OLD_TITLES" )
-[ -f "$BLACKLIST" ] && FORUM_ARGS+=( --blacklist "$BLACKLIST" )
-[ -f "$AUTHORS_BLACKLIST" ] && FORUM_ARGS+=( --authors-blacklist "$AUTHORS_BLACKLIST" )
-[ -f "$VERSIONS_BLACKLIST" ] && FORUM_ARGS+=( --versions-blacklist "$VERSIONS_BLACKLIST" )
-[ -d "$EXPORTS_DIR" ] && FORUM_ARGS+=( --exports-dir "$EXPORTS_DIR" )
+# One process writes both copies from manifests/titles read once: first the
+# machine outputs ($MACHINE_MD, $DIFF_JSON) with NO blacklist applied — byte
+# for byte what a separate unfiltered run writes (test_generate_changelog
+# checks this against the previous two-run script) — then the display outputs,
+# the only ones the blacklists below are applied to.
+ARGS=( --new-tag "$TAG" --json "$DIFF_JSON" )
+[ -n "$PREV_TAG" ] && ARGS+=( --old-tag "$PREV_TAG" )
+[ -n "$NEW_TITLES" ] && ARGS+=( --titles "$NEW_TITLES" )
+[ -s "$OLD_TITLES" ] && ARGS+=( --prev-titles "$OLD_TITLES" )
+[ -d "$EXPORTS_DIR" ] && ARGS+=( --exports-dir "$EXPORTS_DIR" )
+ARGS+=( --forum-md "$CHANGELOG" --forum-json "$FORUM_JSON" --forum-short-md "$RELEASE_NOTES" )
+[ -f "$BLACKLIST" ] && ARGS+=( --blacklist "$BLACKLIST" )
+[ -f "$AUTHORS_BLACKLIST" ] && ARGS+=( --authors-blacklist "$AUTHORS_BLACKLIST" )
+[ -f "$VERSIONS_BLACKLIST" ] && ARGS+=( --versions-blacklist "$VERSIONS_BLACKLIST" )
 python3 "$WORKDIR/generate_changelog.py" \
-  "$OLD_MANIFEST" "$NEW_MANIFEST" "$CHANGELOG" "${FORUM_ARGS[@]}"
+  "$OLD_MANIFEST" "$NEW_MANIFEST" "$MACHINE_MD" "${ARGS[@]}"
 
 echo "----- CHANGELOG.md -----"
 sed -n '1,40p' "$CHANGELOG"

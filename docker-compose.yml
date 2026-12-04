@@ -17,11 +17,28 @@ services:
     # `--quiet` suppresses nothing at severity W/E/F, and the release workflow
     # replays those separately after the run — this cuts duplication, not
     # diagnostics.
-    command: ["mongod", "--quiet", "--wiredTigerCacheSizeGB", "2.5"]
+    #
+    # Memory (issue #8, E04/E07): both numbers are compose variables so a
+    # benchmark can try others without editing this file.  They are set in the
+    # environment of `docker compose up` (interpolation), not in a service's
+    # `environment:`.  Defaults, measured on GitHub runners (4 vCPU, 16 GiB;
+    # export benchmark run 47202654138, same dump and Sefaria commit per leg):
+    #   MONGO_WT_CACHE_GB=4.5   WiredTiger cache.  The links export is a FETCH
+    #                           in refs.0 order over 5.2 M docs, and each row
+    #                           also resolves Refs against index/vstate/etc.:
+    #                           links took 514-521 s at 2.5 GB and 355 s at
+    #                           4.5 GB (row work 433 s -> 266 s), byte-identical.
+    #   MONGO_MEMORY_LIMIT=7g   container cap: cache + 2 concurrent index builds
+    #                           × 200 MB sorter + ~0.5 GB baseline ≈ 5.4 GB.
+    # Host budget: 7 GiB (mongod cap) + exporter peak 2.7 GiB (links ref cache
+    # on, run_exports.py) + the runner's own ~1.5 GiB stays under 16 GiB; the
+    # sampled host memory peak at 4.5 GB was 8.7 GiB.  Earlier releases ran
+    # 2.5 / 6g; set those to reproduce them.
+    command: ["mongod", "--quiet", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-4.5}"]
     deploy:
       resources:
         limits:
-          memory: 6g
+          memory: ${MONGO_MEMORY_LIMIT:-7g}
     healthcheck:
       test: ["CMD", "mongosh", "--eval", "db.runCommand({ ping: 1 })"]
       interval: 10s
@@ -49,6 +66,13 @@ services:
       - MONGO_DB_NAME=sefaria
       - SEFARIA_EXPORT_PATH=/app/exports
       - TS_STAMP=${TS_STAMP:-}
+      # Set by release.yml (issue #8, E01/E08): the exact upstream commit whose
+      # requirements the image baked, and the exporter/image identity that
+      # record_environment.py writes into output/provenance/.  Empty locally.
+      - SEFARIA_PROJECT_REF=${SEFARIA_PROJECT_REF:-}
+      - EXPORTER_COMMIT=${EXPORTER_COMMIT:-}
+      - EXPORTER_IMAGE_ID=${EXPORTER_IMAGE_ID:-}
+      - EXPORTER_IMAGE_DIGEST=${EXPORTER_IMAGE_DIGEST:-}
     volumes:
       - ./exports:/app/exports
       - ./output:/app/output

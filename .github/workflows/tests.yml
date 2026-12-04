@@ -14,9 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Fetch the pinned differential-test baseline
+        run: python3 issue8_baseline.py
+
       # The suite imports the forum client and the image validator.
       - name: Install test dependencies
-        run: python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata pillow
+        run: python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata pillow unicodecsv==0.14.1 "pymongo==4.15.*"
 
       - name: Run exporter and release-tool tests
         run: python3 -m unittest discover -v
