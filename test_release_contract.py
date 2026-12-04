@@ -215,8 +215,6 @@ class BaselineDifferentialTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.old = issue8_baseline.load_baseline_module(
             "release_contract.py", "baseline_release_contract", Path(self.temporary.name))
-        if self.old is None:
-            self.skipTest("baseline commit is not available in this checkout")
 
     def both(self, argv):
         return run_main(self.old.main, argv), run_main(release_contract.main, argv)

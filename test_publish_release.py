@@ -343,8 +343,6 @@ class BaselineDifferentialTest(unittest.TestCase):
 
     def setUp(self):
         source = issue8_baseline.baseline_source(".github/workflows/release.yml")
-        if source is None:
-            self.skipTest("baseline commit is not available in this checkout")
         self.baseline_text = source.decode("utf-8")
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

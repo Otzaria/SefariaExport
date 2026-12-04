@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tools.benchmark.normalized_hashes import normalize_versions
+
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / "tools" / "benchmark"
 
@@ -104,8 +106,63 @@ class CompareRunsTest(unittest.TestCase):
             self.assertEqual(code, 0, text)
             self.assertIn("live textimages differences: 1", text)
 
+    def test_merged_formatting_changes_fail_the_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            documents = [b'{"text":["same"],"versions":[["v","s"]]}\n',
+                         b'{\n  "versions": [["v", "s"]],\n  "text": ["same"]\n}\n']
+            legs = []
+            for name, data in zip(("baseline", "candidate"), documents):
+                path = "json/a/merged.json"
+                norm = "merged-normalized:" + sha(normalize_versions(data))
+                legs.append(write_leg(base, name, {path: sha(data)}, {path: norm}))
+            code, text = self.run_compare(base, *legs)
+            self.assertEqual(code, 1, text)
+            self.assertIn("1 differing paths", text)
+
 
 class NormalizedHashesTest(unittest.TestCase):
+    def test_only_raw_array_elements_move(self):
+        import itertools
+        elements = [b'["Z", null]', b'["A", "brackets ], \\\"versions\\\": ["]',
+                    '["א", "מקור"]'.encode()]
+        prefix = b'{\r\n "nested": {"versions": [2, 1]},\r\n "versions": [\r\n  '
+        separator = b',\r\n  '
+        suffix = b'\r\n ], "text": ["unchanged"]\r\n}\r\n'
+        expected = prefix + separator.join(sorted(elements)) + suffix
+        for order in itertools.permutations(elements):
+            self.assertEqual(expected, normalize_versions(prefix + separator.join(order) + suffix))
+
+    def test_formatting_key_order_and_escapes_remain_significant(self):
+        baseline = b'{"versions": [["b", "s"], ["a", "s"]], "meta": {"x": 1, "y": 2}}\n'
+        variants = [
+            baseline.replace(b'"meta":', b' "meta":'),
+            baseline.replace(b'{"x": 1, "y": 2}', b'{"y": 2, "x": 1}'),
+            b'{"meta": {"x": 1, "y": 2}, "versions": [["b", "s"], ["a", "s"]]}\n',
+            baseline.replace(b'\n', b'\r\n'),
+            baseline.rstrip(b'\n'),
+            baseline.replace(b'["b", "s"]', b'["b","s"]'),
+            baseline.replace(b'"a"', b'"\\u0061"'),
+            baseline.replace(b'"versions"', b'"ver\\u0073ions"'),
+            baseline.replace(b'], [', b'],  ['),
+        ]
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertEqual(json.loads(baseline), json.loads(variant))
+                self.assertNotEqual(normalize_versions(baseline), normalize_versions(variant))
+
+    def test_documents_without_a_reorderable_top_level_array_stay_verbatim(self):
+        for data in (b'{ "versions": [] }\r\n', b'{"versions": [["v","s"]]}\n',
+                     b'{"nested": {"versions": [2,1]}}', b'{"versions": null}', b'[2,1]'):
+            self.assertEqual(data, normalize_versions(data))
+
+    def test_duplicate_keys_and_invalid_json_fail(self):
+        for data in (b'{"versions": [2,1], "versions": [1,2]}',
+                     b'{"versions": [2,1], "text": {"x": 1, "x": 2}}',
+                     b'{"versions": [2,1],}', b'{"versions": [2,1]} trailing'):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                normalize_versions(data)
+
     def test_only_merged_versions_order_is_normalised(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             for root, versions, text in ((a, [["V1", "s1"], ["V2", None]], "x"),

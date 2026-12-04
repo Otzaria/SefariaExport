@@ -108,9 +108,15 @@ these integration tests are skipped; the regular mocked unit suite still runs.
 ## Regression checks
 
 ```sh
+python3 issue8_baseline.py
 python3 -m unittest -v test_critical_indexes.py
 python3 -m unittest discover -v
 ```
+
+`issue8_baseline.py` fetches the exact pre-optimization commit when a shallow
+checkout lacks it. CI and the release/recovery preflights run it before the
+tests; a missing baseline or failed fetch is an error, rather than a skipped
+differential test.
 
 The focused tests cover swallowed index creation errors, valid reverse and
 compound indexes, classic/SBE/nested plans, rejected alternatives, empty `EOF`
@@ -126,6 +132,12 @@ same Sefaria-Project commit, and then compares every exported byte.  Runs
 47202654138, 47211307620 and 47221011331 (5–6 legs each).
 
 ### Output equivalence
+
+The benchmark normalizes only the order of the raw elements in the top-level
+`merged.json` `versions` array. All other bytes, including whitespace, key
+order, escapes and line endings, remain significant. Duplicate JSON keys fail
+the check. Regression tests cover formatting-only changes as well as content
+changes and allowed version permutations.
 
 * All candidate legs — different runners, links knobs on and off, zstd -16 and
   -18, the query profiler on — wrote the same 16,568 files byte for byte.

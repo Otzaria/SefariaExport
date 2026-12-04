@@ -392,8 +392,7 @@ class StageDifferentialTest(unittest.TestCase):
         self.baseline = self.root / "baseline"
         self.baseline.mkdir()
         for name in SCRIPT_FILES:
-            if issue8_baseline.write_baseline(name, self.baseline) is None:
-                self.skipTest("baseline commit is not available in this checkout")
+            issue8_baseline.write_baseline(name, self.baseline)
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         (bin_dir / "gh").write_text(FAKE_GH)
