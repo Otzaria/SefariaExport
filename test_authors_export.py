@@ -4,6 +4,8 @@ These run without a Sefaria checkout or a Mongo instance — `run_authors_export
 imports `sefaria.system.database` lazily, so a stub module in `sys.modules` is
 enough to pin the behaviour.
 """
+import contextlib
+import io
 import json
 import os
 import sys
@@ -301,7 +303,7 @@ class AuthorsExportRobustnessTest(AuthorsExportTest):
             {"slug": "a", "subclass": "author", "titles": [{"text": "א", "lang": "he"}]},
         ])
         _query, projection = topics.queries[0]
-        self.assertEqual({"slug": 1, "titles": 1, "_id": 0}, projection)
+        self.assertEqual({"slug": 1, "titles": 1, "properties": 1, "_id": 0}, projection)
 
 
 class AuthorsChangelogVisibilityTest(unittest.TestCase):
@@ -336,3 +338,81 @@ class AuthorsChangelogVisibilityTest(unittest.TestCase):
 
         _links, _versions, _toc, authors = non_book_counts({}, {"authors.json": "a" * 64})
         self.assertTrue(authors)
+
+
+class FakeIndex:
+    def __init__(self, authors):
+        self.authors = authors
+
+    def distinct(self, field):
+        assert field == "authors"
+        return list(self.authors)
+
+
+class AuthorsUpstreamFieldsTest(AuthorsExportTest):
+    """kdroidFilter/SefariaExport's reader (SefariaAuthorTopics) reads `heTitles`
+    and the life data from the same file, so every record carries them too."""
+
+    def _run_with_index(self, docs, referenced):
+        index = FakeIndex(referenced)
+        original = self._install_fake_db
+
+        def install(d):
+            topics = original(d)
+            sys.modules["sefaria.system.database"].db.index = index
+            return topics
+
+        self._install_fake_db = install
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out, _ = self._run(docs)
+        return out, buf.getvalue()
+
+    def test_records_carry_upstream_fields(self):
+        out, _ = self._run_with_index([
+            {
+                "slug": "rashi",
+                "subclass": "author",
+                "titles": [
+                    {"text": "Rashi", "lang": "en", "primary": True},
+                    {"text": 'רש"י', "lang": "he", "primary": True},
+                    {"text": " רבי שלמה יצחקי ", "lang": "he"},
+                    {"text": 'רש"י', "lang": "he"},
+                ],
+                "properties": {
+                    "birthYear": {"value": 1040, "dataSource": "x"},
+                    "deathYear": {"value": 1105},
+                    "deathYearIsApprox": {"value": False},
+                    "era": {"value": "RI"},
+                },
+            },
+        ], ["rashi"])
+        rec = out[0]
+        self.assertEqual(["רש\"י", "רבי שלמה יצחקי"], rec["heTitles"])
+        self.assertEqual(1040, rec["birthYear"])
+        self.assertIsNone(rec["birthYearIsApprox"])
+        self.assertEqual(1105, rec["deathYear"])
+        self.assertIs(False, rec["deathYearIsApprox"])
+        self.assertEqual("RI", rec["era"])
+        # The fork's own fields are unchanged.
+        self.assertEqual('רש"י', rec["primaryHe"])
+        self.assertEqual("Rashi", rec["primaryEn"])
+
+    def test_malformed_properties_become_null(self):
+        out, _ = self._run_with_index([
+            {"slug": "a", "subclass": "author", "titles": [{"text": "א", "lang": "he"}],
+             "properties": ["not", "a", "dict"]},
+            {"slug": "b", "subclass": "author", "titles": [{"text": "ב", "lang": "he"}],
+             "properties": {"birthYear": 5, "era": {"value": {"$date": 1}}}},
+        ], ["a", "b"])
+        for rec in out:
+            for name in ("birthYear", "birthYearIsApprox", "deathYear", "deathYearIsApprox", "era"):
+                self.assertIsNone(rec[name], (rec["slug"], name))
+
+    def test_book_authors_outside_the_selection_are_named_not_added(self):
+        out, log = self._run_with_index([
+            {"slug": "a", "subclass": "author", "titles": [{"text": "א", "lang": "he"}]},
+        ], ["a", "not-an-author-topic"])
+        self.assertEqual(["a"], [r["slug"] for r in out])
+        self.assertIn("1 of 2 author slugs", log)
+        self.assertIn("not-an-author-topic", log)

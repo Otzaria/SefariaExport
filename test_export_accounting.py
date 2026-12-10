@@ -1028,6 +1028,7 @@ class ExitGateEndToEndTest(SefariaStubMixin, unittest.TestCase):
             return links_stub()
 
         for name, stub in (("run_authors_export", lambda: None),
+                           ("run_version_metadata_export", lambda: None),
                            ("run_links_export_extended", run_links)):
             patcher = mock.patch.object(run_exports, name, stub)
             patcher.start()
@@ -1135,7 +1136,8 @@ class ExitGateEndToEndTest(SefariaStubMixin, unittest.TestCase):
         self.assertEqual(0, code)
         perf = Path(self.workspace) / "output" / "performance" / run_exports.PERF_FILENAME
         data = json.loads(perf.read_text(encoding="utf-8"))
-        self.assertEqual({"authors", "merged", "versions", "links", "schemas", "toc"},
+        self.assertEqual({"authors", "version_metadata", "merged", "versions", "links",
+                          "schemas", "toc"},
                          set(data["stages"]))
         self.assertTrue(all(s["status"] == "ok" for s in data["stages"].values()))
         self.assertIn("⏱️  stage links: wall", out)
@@ -1164,7 +1166,8 @@ class ExitGateEndToEndTest(SefariaStubMixin, unittest.TestCase):
                  (Path(self.workspace) / "output" / "performance" / "marks.jsonl")
                  .read_text(encoding="utf-8").splitlines()]
         self.assertEqual(
-            [(e, s) for s in ("authors", "merged", "versions", "links", "schemas", "toc")
+            [(e, s) for s in ("authors", "version_metadata", "merged", "versions", "links",
+                              "schemas", "toc")
              for e in ("begin", "end")],
             [(m["event"], m["stage"]) for m in marks])
         self.assertTrue((Path(self.workspace) / "output" / "performance"
