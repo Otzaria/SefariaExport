@@ -1614,7 +1614,7 @@ def run_authors_export() -> None:
     records = []
     cursor = db.topics.find(
         {"subclass": "author"},
-        {"slug": 1, "titles": 1, "_id": 0},
+        {"slug": 1, "titles": 1, "properties": 1, "_id": 0},
     )
     for doc in cursor:
         slug = (doc.get("slug") or "").strip()
@@ -1628,6 +1628,7 @@ def run_authors_export() -> None:
             "primaryHe": _primary(titles, "he"),
             "primaryEn": _primary(titles, "en"),
             "titles": titles,
+            **_author_upstream_fields(doc, titles),
         })
 
     # Sorted here rather than in Mongo: `topics` carries no index after the
@@ -1664,6 +1665,122 @@ def run_authors_export() -> None:
         f"✅ authors export: {len(records)} author topics "
         f"({with_he} with a Hebrew primary, {total_titles} title forms) -> {out_path}"
     )
+    _report_unexported_book_authors(db, {r["slug"] for r in records})
+
+
+# Fields of kdroidFilter/SefariaExport's authors.json (read by its
+# SefariaAuthorTopics), added to each record so both readers can load the file.
+AUTHOR_PROPERTIES = (
+    "birthYear",
+    "birthYearIsApprox",
+    "deathYear",
+    "deathYearIsApprox",
+    "era",
+)
+
+
+def _json_scalar(value):
+    """`value` if JSON can hold it as-is, else None (BSON dates, ObjectIds...)."""
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    return None
+
+
+def _author_upstream_fields(doc, titles) -> dict:
+    """`heTitles` and the life data of one author topic, in upstream's shape.
+
+    `heTitles` comes from the normalized `titles`, so it is trimmed, deduped
+    and primary-first. Property values are Sefaria's raw `value`.
+    """
+    properties = doc.get("properties")
+    if not isinstance(properties, dict):
+        properties = {}
+    fields = {"heTitles": [t["text"] for t in titles if t["lang"] == "he"]}
+    for name in AUTHOR_PROPERTIES:
+        prop = properties.get(name)
+        fields[name] = _json_scalar(prop.get("value")) if isinstance(prop, dict) else None
+    return fields
+
+
+def _report_unexported_book_authors(db, exported_slugs) -> None:
+    """Name the author slugs books reference that authors.json does not hold.
+
+    Upstream selects topics by `index.authors`, this export by
+    `subclass: author`. Logged only, so the selection stays as it is.
+    """
+    try:
+        referenced = {s for s in db.index.distinct("authors") if isinstance(s, str) and s}
+    except Exception as exc:  # diagnostic only, never fails the export
+        print(f"⚠️  could not list the authors books reference: {exc}")
+        return
+    missing = sorted(referenced - exported_slugs)
+    if missing:
+        shown = ", ".join(missing[:NAMES_IN_LOG])
+        more = f" … and {len(missing) - NAMES_IN_LOG} more" if len(missing) > NAMES_IN_LOG else ""
+        print(f"⚠️  {len(missing)} of {len(referenced)} author slugs that books reference "
+              f"are not in {AUTHORS_EXPORT_FILENAME}: {shown}{more}")
+
+
+VERSIONS_METADATA_FILENAME = "versions.json"
+
+# Fields of kdroidFilter/SefariaExport's versions.json (read by its
+# SefariaVersionLicenses to join licenses on (title, versionTitle)).
+VERSION_METADATA_FIELDS = (
+    "title",
+    "versionTitle",
+    "versionTitleInHebrew",
+    "versionSource",
+    "license",
+    "actualLanguage",
+    "digitizedBySefaria",
+)
+
+
+def run_version_metadata_export() -> None:
+    """Write `exports/versions.json`: the metadata of every Hebrew text version.
+
+    merged.json keeps only `[versionTitle, versionSource]` per version and drops
+    the license. This dumps the raw records, copyright ones included, so a
+    consumer can join them back on (title, versionTitle). Values are as-is (no
+    license normalization); a record without a usable string title or
+    versionTitle is skipped and named, since no consumer can join it.
+    """
+    from sefaria.system.database import db
+
+    export_base = os.environ.get("SEFARIA_EXPORT_PATH") or os.path.join(
+        os.environ.get("GITHUB_WORKSPACE", os.getcwd()), "exports"
+    )
+    os.makedirs(export_base, exist_ok=True)
+
+    projection = {field: 1 for field in VERSION_METADATA_FIELDS}
+    projection["_id"] = 0
+    records, skipped = [], []
+    for doc in db.texts.find({"language": "he"}, projection):
+        title, version_title = doc.get("title"), doc.get("versionTitle")
+        if not (isinstance(title, str) and title and isinstance(version_title, str) and version_title):
+            skipped.append(repr((title, version_title))[:200])
+            continue
+        records.append({field: _json_scalar(doc.get(field)) for field in VERSION_METADATA_FIELDS})
+    if skipped:
+        print(f"⚠️  {len(skipped)} Hebrew version(s) without a usable title/versionTitle "
+              f"left out of {VERSIONS_METADATA_FILENAME}: "
+              f"{', '.join(skipped[:NAMES_IN_LOG])}")
+    if not records:
+        raise RuntimeError(
+            "no Hebrew version found in db.texts — "
+            f"refusing to write an empty {VERSIONS_METADATA_FILENAME}"
+        )
+    # The full record breaks ties, so the file is byte-identical across runs.
+    records.sort(key=lambda r: (r["title"], r["versionTitle"],
+                                json.dumps(r, ensure_ascii=False, sort_keys=True)))
+
+    out_path = os.path.join(export_base, VERSIONS_METADATA_FILENAME)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(records, fh, ensure_ascii=False, indent=1)
+        fh.write("\n")
+    licensed = sum(1 for r in records if r["license"])
+    print(f"✅ versions metadata export: {len(records)} Hebrew versions "
+          f"({licensed} with a license) -> {out_path}")
 
 
 def build_export_report(merged=None, versions=None, links=None,
@@ -1809,7 +1926,8 @@ PROFILE_ENV = "SEFARIA_EXPORT_PROFILE"       # e.g. "links" or "merged,links" or
 PERF_FILENAME = "run_exports_stages.json"
 PROFILE_TOP_N = 50
 
-EXPORT_STAGES = ("authors", "merged", "versions", "links", "schemas", "toc")
+EXPORT_STAGES = ("authors", "version_metadata", "merged", "versions", "links",
+                 "schemas", "toc")
 # The stages a lost title stops (E21): everything after the text passes.
 STAGES_AFTER_TEXTS = ("links", "schemas", "toc")
 
@@ -2017,6 +2135,10 @@ def main() -> int:
         stage = "authors"
         print(f"\n{'='*60}\n▶️  Running authors export...\n{'='*60}")
         recorder.run(stage, run_authors_export)
+
+        stage = "version_metadata"
+        print(f"\n{'='*60}\n▶️  Running versions metadata export (versions.json)...\n{'='*60}")
+        recorder.run(stage, run_version_metadata_export)
 
         stage = "merged"
         print("\n" + "="*60)
