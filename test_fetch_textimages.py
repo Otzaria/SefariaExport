@@ -1,3 +1,4 @@
+import email.utils
 import hashlib
 import importlib.util
 import io
@@ -7,8 +8,11 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections import Counter
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +40,25 @@ def book_fixture(root: Path, *urls: str, filename: str = "merged.json") -> Path:
     text = [f'<img src="{url}">' for url in urls]
     book.write_text(json.dumps({"text": text}, ensure_ascii=False), encoding="utf-8")
     return book
+
+
+def image_urls(prefix: str, count: int) -> list[str]:
+    return [f"https://textimages.sefaria.org/{prefix}_{i:03}.png" for i in range(count)]
+
+
+class VirtualClock:
+    """Time that passes only when the code under test sleeps."""
+
+    def __init__(self):
+        self.now = 0.0
+        self._lock = threading.Lock()
+
+    def sleep(self, seconds):
+        with self._lock:
+            self.now += max(0.0, seconds)
+
+    def monotonic(self):
+        return self.now
 
 
 class UrlScanTest(unittest.TestCase):
@@ -200,6 +223,25 @@ class HttpDownloadTest(unittest.TestCase):
             fetch_textimages.download(url, sleep=backoffs.append)
         self.assertEqual(len(calls), 1)
 
+    def test_429_waits_at_least_the_retry_after_seconds(self):
+        url, calls = self.start_server([(429, {"Retry-After": "40"}, b""), (200, {"Content-Length": len(PNG)}, PNG)])
+        waits = []
+        self.assertEqual(fetch_textimages.download(url, sleep=waits.append), PNG)
+        self.assertEqual(len(calls), 2)
+        # The wait is measured from the moment the 429 was read.
+        self.assertGreaterEqual(sum(waits), 39.9)
+        self.assertLess(sum(waits), 60)
+
+    def test_429_retry_after_may_be_an_http_date(self):
+        # An HTTP-date has one-second resolution: 61 s ahead is more than 60 s.
+        retry_at = email.utils.formatdate(time.time() + 61, usegmt=True)
+        url, calls = self.start_server([(429, {"Retry-After": retry_at}, b""), (200, {"Content-Length": len(PNG)}, PNG)])
+        waits = []
+        self.assertEqual(fetch_textimages.download(url, sleep=waits.append), PNG)
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(sum(waits), 59.5)
+        self.assertLess(sum(waits), 90)
+
     def test_oversized_and_partial_content_responses_are_left_out(self):
         limit = len(PNG)
         cases = (
@@ -218,11 +260,252 @@ class HttpDownloadTest(unittest.TestCase):
                 self.assertEqual(list(out.iterdir()), [])
 
 
+class RateLimitTest(unittest.TestCase):
+    """Run 50630136242 (20.12): textimages.sefaria.org answered 429 for 536 of
+    952 images. Each got two short backoffs and was left out, the step exited
+    0, and the release went out without them."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.exports = Path(tmp.name)
+
+    def serve(self, respond):
+        """A local stand-in for textimages.sefaria.org; returns a fetch that uses it through http_get."""
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, headers, body = respond(self.path.lstrip("/"))
+                self.send_response(status)
+                for header, value in headers.items():
+                    self.send_header(header, str(value))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.enterContext(patch.dict(os.environ, {"no_proxy": "127.0.0.1"}))
+        base = f"http://127.0.0.1:{server.server_port}"
+        return lambda url: fetch_textimages.http_get(f"{base}/{fetch_textimages.cache_name(url)}")
+
+    def finish_within(self, seconds, call):
+        outcome = []
+
+        def target():
+            try:
+                outcome.append((True, call()))
+            except BaseException as error:  # handed to the test thread below
+                outcome.append((False, error))
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        thread.join(seconds)
+        self.assertTrue(outcome, f"did not finish within {seconds} s")
+        ok, value = outcome[0]
+        if not ok:
+            raise value
+        return value
+
+    def run_main(self, fetch):
+        """main() as the pipeline runs it, with the network and the clock replaced."""
+        real_run = fetch_textimages.run
+        clock = VirtualClock()
+        out = io.StringIO()
+        with patch.dict(os.environ, {"SEFARIA_EXPORT_PATH": str(self.exports)}), \
+                patch.object(fetch_textimages, "run", lambda exports: real_run(exports, fetch=fetch, sleep=clock.sleep)), \
+                redirect_stdout(out):
+            code = fetch_textimages.main()
+        report = json.loads((self.exports / "metadata" / "textimages_report.json").read_text(encoding="utf-8"))
+        return code, report, out.getvalue()
+
+    def test_a_429_window_costs_no_image_when_retry_after_is_honoured(self):
+        clock = VirtualClock()
+        refused = []
+
+        def respond(_path):
+            # Retry-After: 120 from time 0. The client counts from the moment
+            # it read the answer, so the window closes a second early here.
+            if clock.now < 119:
+                refused.append(clock.now)
+                return 429, {"Retry-After": "120"}, b""
+            return 200, {"Content-Length": len(PNG)}, PNG
+
+        fetch = self.serve(respond)
+        book_fixture(self.exports, *image_urls("figure", 10))
+        # One worker, so the virtual clock is that worker's own time.
+        with patch.object(fetch_textimages, "PARALLELISM", 1):
+            report = self.finish_within(30, lambda: fetch_textimages.run(self.exports, fetch=fetch, sleep=clock.sleep))
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(report["stored"], 10)
+        self.assertEqual(len(refused), 1, "requests went out before Retry-After had passed")
+
+    def test_a_429_holds_back_every_worker_and_lowers_parallelism(self):
+        workers = 4
+        trigger, *others = image_urls("figure", 13)
+        book_fixture(self.exports, trigger, *others)
+        lock = threading.Lock()
+        events = []  # (kind, thread, seconds)
+        held = threading.Semaphore(0)
+        released = threading.Event()
+        answered = []
+        in_flight_after_429 = [0, 0]  # now, peak
+
+        def respond(path):
+            if path == fetch_textimages.cache_name(trigger) and not answered:
+                # Refuse only once every other worker has a request in flight,
+                # so none of them can have started after the 429 unnoticed.
+                for _ in range(workers - 1):
+                    held.acquire(timeout=5)
+                answered.append(path)
+                return 429, {"Retry-After": "30"}, b""
+            if not released.is_set():
+                held.release()
+                released.wait(5)
+            return 200, {"Content-Length": len(PNG)}, PNG
+
+        http_fetch = self.serve(respond)
+
+        def fetch(url):
+            me = threading.get_ident()
+            with lock:
+                after_429 = any(kind == "429" for kind, _, _ in events)
+                events.append(("start", me, 0))
+                if after_429:
+                    in_flight_after_429[0] += 1
+                    in_flight_after_429[1] = max(in_flight_after_429)
+            try:
+                return http_fetch(url)
+            except OSError:
+                with lock:
+                    events.append(("429", me, 0))
+                raise
+            finally:
+                if after_429:
+                    with lock:
+                        in_flight_after_429[0] -= 1
+
+        def sleep(seconds):
+            with lock:
+                events.append(("sleep", threading.get_ident(), seconds))
+            released.set()
+
+        with patch.object(fetch_textimages, "PARALLELISM", workers):
+            report = self.finish_within(30, lambda: fetch_textimages.run(self.exports, fetch=fetch, sleep=sleep))
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(report["stored"], 13)
+        first_429 = next(i for i, (kind, _, _) in enumerate(events) if kind == "429")
+        for i, (kind, thread, _) in enumerate(events):
+            if kind == "start" and i > first_429:
+                waited = [s for k, t, s in events[first_429:i] if k == "sleep" and t == thread]
+                self.assertTrue(waited and max(waited) >= 29.9, f"request {i} went out without waiting for Retry-After")
+        self.assertLessEqual(in_flight_after_429[1], workers // 2)
+
+    def test_temporary_failures_get_another_pass(self):
+        flaky, steady = image_urls("figure", 2)
+        book_fixture(self.exports, flaky, steady)
+        attempts = Counter()
+
+        def fetch(url):
+            attempts[url] += 1
+            if url == flaky and attempts[url] <= 3:
+                raise OSError("http 503")
+            return PNG
+
+        report = fetch_textimages.run(self.exports, fetch=fetch, sleep=VirtualClock().sleep)
+        self.assertEqual(report, {"attempted": 2, "stored": 2, "failures": []})
+        self.assertEqual(attempts[flaky], 4)
+
+    # SeforimLibrary refuses a library build with more than 20 images it could
+    # not embed (IMAGE_EMBED_MAX_FAILURES in manual-generate-release.yml).
+    def test_more_temporary_failures_than_the_library_tolerates_fail_the_step(self):
+        book_fixture(self.exports, *image_urls("figure", 21))
+
+        def fetch(_url):
+            raise OSError("http 429")
+
+        code, report, out = self.run_main(fetch)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(report["failures"]), 21)
+        self.assertIn("::error::", out)
+
+    def test_temporary_failures_within_the_library_limit_do_not_fail_the_step(self):
+        book_fixture(self.exports, *image_urls("figure", 20))
+
+        def fetch(_url):
+            raise OSError("http 429")
+
+        code, report, _out = self.run_main(fetch)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(report["failures"]), 20)
+
+    def test_definitive_failures_never_fail_the_step(self):
+        missing = image_urls("missing", 25)
+        broken = image_urls("broken", 5)
+        book_fixture(self.exports, *missing, *broken)
+
+        def fetch(url):
+            if url in missing:
+                raise fetch_textimages.FinalError("http 404")
+            return PNG[:-1]
+
+        code, report, _out = self.run_main(fetch)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(report["failures"]), 30)
+        self.assertNotIn("transient_failures", report)
+
+    def test_report_of_a_run_without_temporary_failures_keeps_its_shape(self):
+        stored, missing, broken = image_urls("figure", 3)
+        book_fixture(self.exports, stored, missing, broken)
+
+        def fetch(url):
+            if url == missing:
+                raise fetch_textimages.FinalError("http 404")
+            return PNG if url == stored else PNG[:-1]
+
+        code, report, _out = self.run_main(fetch)
+        self.assertEqual(code, 0)
+        self.assertEqual(report, {
+            "attempted": 3,
+            "stored": 1,
+            "failures": [{"url": missing, "reason": "http 404"}, {"url": broken, "reason": "incomplete-image"}],
+        })
+        self.assertEqual(
+            sorted(p.name for p in (self.exports / "textimages").iterdir()),
+            sorted([fetch_textimages.cache_name(stored), fetch_textimages.cache_name(stored) + ".url"]),
+        )
+
+
 class PipelineTest(unittest.TestCase):
     def test_images_are_fetched_after_the_manifest_and_before_the_archive(self):
         entrypoint = (ROOT / "entrypoint.sh").read_text(encoding="utf-8")
         self.assertLess(entrypoint.index("./15a_generate_manifest.sh"), entrypoint.index("./16a_fetch_textimages.sh"))
         self.assertLess(entrypoint.index("./16a_fetch_textimages.sh"), entrypoint.index("./17_build_combined_archive.sh"))
+
+    def test_a_failed_image_step_stops_the_release_before_anything_is_published(self):
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+        def step(name):
+            start = workflow.index(f"- name: {name}\n")
+            return start, workflow[start:workflow.index("- name:", start + 1)]
+
+        export_at, export = step("Run export pipeline via Docker Compose")
+        self.assertNotIn("continue-on-error", export)
+        # A failed step ends entrypoint.sh before 17 builds the archive, and
+        # nothing is collected, uploaded or published without one.
+        collect_at, collect = step("Collect required release inputs")
+        self.assertIn("[[ ${#archives[@]} -gt 0 ]]", collect)
+        self.assertNotIn("if:", collect)
+        self.assertLess(export_at, collect_at)
+        self.assertLess(collect_at, workflow.index("- name: Create draft and upload immutable assets"))
+        self.assertLess(collect_at, workflow.index("- name: Publish verified release last"))
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "manifest tools unavailable")
     def test_manifest_excludes_previous_bundle_and_report(self):
