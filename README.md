@@ -111,7 +111,7 @@ bash 15_verify_exports.sh
 bash 16_drop_db.sh
 ```
 
-11a) Bundle the referenced images for the library build. This replaces `exports/textimages/` on each run and uses Pillow from step 6 to validate raster images. Each image is limited to 5 MiB and, for raster images, 25 million pixels across all frames. Failed downloads are omitted and recorded in `exports/metadata/textimages_report.json` inside the archive. The image files and report are excluded from the book changelog.
+11a) Bundle the referenced images for the library build. This replaces `exports/textimages/` on each run and uses Pillow from step 6 to validate raster images. Each image is limited to 5 MiB and, for raster images, 25 million pixels across all frames. Failed downloads are omitted and recorded in `exports/metadata/textimages_report.json` inside the archive. Temporary failures (408, 429, 5xx, timeouts, dropped connections) are retried first: a 429 or a `Retry-After` holds back every request for as long as the server asked (up to 120 s a time) and halves the parallelism, and images still failing get up to three more passes, all within 20 minutes. If more than 20 images still fail on temporary errors (the limit SeforimLibrary's build accepts), the step fails before the archive is built, so nothing is published; re-run the export. Definitive failures (404, a broken, oversized or placeholder image) never fail the step. The image files and report are excluded from the book changelog.
 ```
 bash 16a_fetch_textimages.sh
 ```
