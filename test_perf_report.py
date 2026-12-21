@@ -289,6 +289,14 @@ class EntrypointAccountingTest(unittest.TestCase):
         self.assertEqual(ran[-2:], ["14_run_exports", "14a_verify_unread_collections"])
         self.assertNotIn("15a_generate_manifest", ran)
 
+    def test_a_failed_image_step_stops_before_packing(self):
+        """16a fails when too many images are still missing on temporary
+        errors; no archive may be built from that export."""
+        tmp, result, ran = self.run_pipeline(failing={"16a_fetch_textimages": 1})
+        self.assertEqual(1, result.returncode)
+        self.assertEqual("16a_fetch_textimages", ran[-1])
+        self.assertNotIn("17_build_combined_archive", ran)
+
     def test_an_early_failure_still_records_the_environment(self):
         tmp, result, ran = self.run_pipeline(failing={"04_download_small_dump": 2})
         self.assertEqual(2, result.returncode)
