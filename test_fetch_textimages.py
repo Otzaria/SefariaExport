@@ -203,13 +203,21 @@ class HttpDownloadTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"no_proxy": "127.0.0.1"}))
         return f"http://127.0.0.1:{server.server_port}/diagram.png", calls
 
+    def assertBackoffs(self, waits, steps):
+        """Each wait is its step plus up to JITTER of it; a pool-wide pause is
+        counted from the 429, so it can be a moment shorter by the time it is slept."""
+        self.assertEqual(len(waits), len(steps), waits)
+        for wait, step in zip(waits, steps):
+            self.assertGreaterEqual(wait, step - 0.05)
+            self.assertLessEqual(wait, step * (1 + fetch_textimages.JITTER))
+
     def test_short_response_is_retried_against_real_http_server(self):
         headers = {"Content-Type": "image/png", "Content-Length": len(PNG)}
         url, calls = self.start_server([(200, headers, PNG[:17]), (200, headers, PNG)])
         backoffs = []
         self.assertEqual(fetch_textimages.download(url, sleep=backoffs.append), PNG)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(backoffs, [2])
+        self.assertBackoffs(backoffs, [2])
 
     def test_retries_transient_status_but_not_definitive_status(self):
         headers = {"Content-Length": len(PNG)}
@@ -217,7 +225,7 @@ class HttpDownloadTest(unittest.TestCase):
         backoffs = []
         self.assertEqual(fetch_textimages.download(url, sleep=backoffs.append), PNG)
         self.assertEqual(len(calls), 3)
-        self.assertEqual(backoffs, [2, 6])
+        self.assertBackoffs(backoffs, [2, 6])
         url, calls = self.start_server([(404, {}, b"")])
         with self.assertRaisesRegex(fetch_textimages.FinalError, "http 404"):
             fetch_textimages.download(url, sleep=backoffs.append)
@@ -408,6 +416,31 @@ class RateLimitTest(unittest.TestCase):
                 self.assertTrue(waited and max(waited) >= 29.9, f"request {i} went out without waiting for Retry-After")
         self.assertLessEqual(in_flight_after_429[1], workers // 2)
 
+    def test_no_request_starts_after_the_time_budget(self):
+        clock = VirtualClock()
+        requested_at = []
+
+        def respond(_path):
+            requested_at.append(clock.now)
+            return 429, {"Retry-After": "100"}, b""
+
+        fetch = self.serve(respond)
+        urls = image_urls("figure", 12)
+        book_fixture(self.exports, *urls)
+        with patch.object(fetch_textimages, "PARALLELISM", 1):
+            report = self.finish_within(30, lambda: fetch_textimages.run(
+                self.exports, fetch=fetch, sleep=clock.sleep, clock=clock.monotonic))
+        budget = fetch_textimages.TIME_BUDGET_SECONDS
+        self.assertLessEqual(max(requested_at), budget)
+        self.assertLessEqual(clock.now, budget)
+        self.assertEqual(report["stored"], 0)
+        self.assertEqual(report["transient_failures"], 12)
+        reasons = [failure["reason"] for failure in report["failures"]]
+        # Images reached keep the error they got; the rest were never tried.
+        self.assertEqual(reasons[0], "TransientHTTPError: http 429")
+        self.assertEqual(reasons[-1], f"TimeoutError: {fetch_textimages.OUT_OF_TIME}")
+        self.assertEqual(set(reasons), {reasons[0], reasons[-1]})
+
     def test_temporary_failures_get_another_pass(self):
         flaky, steady = image_urls("figure", 2)
         book_fixture(self.exports, flaky, steady)
@@ -481,6 +514,77 @@ class RateLimitTest(unittest.TestCase):
             sorted(p.name for p in (self.exports / "textimages").iterdir()),
             sorted([fetch_textimages.cache_name(stored), fetch_textimages.cache_name(stored) + ".url"]),
         )
+
+
+class RetryPolicyTest(unittest.TestCase):
+    def test_retry_after_is_delay_seconds_or_an_http_date(self):
+        parse = fetch_textimages.retry_after_seconds
+        now = lambda: 1_000_000_000.0  # 2001-09-09T01:46:40Z
+        self.assertEqual(parse("120", now), 120)
+        self.assertEqual(parse(" 0 ", now), 0)
+        self.assertEqual(parse("Sun, 09 Sep 2001 01:48:40 GMT", now), 120)
+        self.assertEqual(parse("Sun, 09 Sep 2001 01:40:00 GMT", now), 0)  # already past
+        for value in (None, "", "-5", "1.5", "soon", "١٢", "Sun, 99 Foo 2001"):
+            with self.subTest(value=value):
+                self.assertIsNone(parse(value, now))
+
+    def test_retry_after_is_capped_and_never_shortens_the_backoff(self):
+        delay = fetch_textimages.retry_delay
+        cap = fetch_textimages.RETRY_AFTER_CAP_SECONDS
+        most = 1 + fetch_textimages.JITTER
+        for retry_after, step, low in ((86_400, 2, cap), (1, 6, 6), (None, 6, 6), (40, 2, 40)):
+            with self.subTest(retry_after=retry_after, step=step):
+                wait = delay(step, fetch_textimages.TransientHTTPError(429, retry_after))
+                self.assertGreaterEqual(wait, low)
+                self.assertLessEqual(wait, low * most)
+
+    def test_429_or_retry_after_slows_the_whole_pool(self):
+        slows = fetch_textimages.asks_to_slow_down
+        Error = fetch_textimages.TransientHTTPError
+        self.assertTrue(slows(Error(429)))
+        self.assertTrue(slows(Error(503, 5)))
+        self.assertFalse(slows(Error(503)))
+        self.assertFalse(slows(TimeoutError("timed out")))
+
+    def test_each_pause_halves_parallelism_once(self):
+        clock = VirtualClock()
+        throttle = fetch_textimages.Throttle(16, clock=clock.monotonic, sleep=clock.sleep)
+        with redirect_stdout(io.StringIO()):
+            throttle.pause(10)
+            throttle.pause(5)  # a request that was already in flight
+            self.assertEqual(throttle.limit, 8)
+            self.assertTrue(throttle.acquire(deadline=60))
+            self.assertEqual(clock.now, 10)
+            throttle.release()
+            for expected in (4, 2, 1, 1):
+                throttle.pause(1)
+                self.assertTrue(throttle.acquire(deadline=60))
+                throttle.release()
+                self.assertEqual(throttle.limit, expected)
+            throttle.pause(100)
+            self.assertFalse(throttle.acquire(deadline=60))
+
+    def test_http_get_keeps_status_and_retry_after(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(503)
+                self.send_header("Retry-After", "7")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.enterContext(patch.dict(os.environ, {"no_proxy": "127.0.0.1"}))
+        with self.assertRaises(fetch_textimages.TransientHTTPError) as caught:
+            fetch_textimages.http_get(f"http://127.0.0.1:{server.server_port}/x.png")
+        self.assertEqual((caught.exception.status, caught.exception.retry_after), (503, 7))
+        self.assertEqual(str(caught.exception), "http 503")
 
 
 class PipelineTest(unittest.TestCase):
