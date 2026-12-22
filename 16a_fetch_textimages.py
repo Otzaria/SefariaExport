@@ -12,8 +12,11 @@ as long as the server asked, and images still failing get further passes
 within a time budget. If more temporary failures remain than the library
 build accepts, the step fails, so the export is never packaged or published
 without them. Every run starts with an empty bundle so an earlier export
-cannot contribute stale files.
+cannot contribute stale files: an image kept from the previous export
+(textimages-cache/, see restore_textimages.sh) is used only while Sefaria's
+bucket lists the same MD5 for it.
 """
+import base64
 import email.utils
 import hashlib
 import http.client
@@ -29,6 +32,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +42,8 @@ from pathlib import Path
 from PIL import Image, ImageSequence
 
 URL_MARKER = b"textimages.sefaria.org/"
+# The public bucket behind the host, 1,000 objects a page (2 pages on 2026-12-22).
+LISTING_URL = "https://storage.googleapis.com/storage/v1/b/textimages.sefaria.org/o"
 URL_RE = re.compile(
     r"https://(?:storage\.googleapis\.com/)?textimages\.sefaria\.org/[^\"'<>\\\n\r\t]+"
 )
@@ -306,21 +312,12 @@ def atomic_write(directory: Path, target: Path, data: bytes) -> None:
         raise
 
 
-def fetch_one(url: str, out_dir: Path, fetch, sleep, throttle=None, deadline=math.inf) -> str | None:
-    """Returns None on success, else the reason the image is left out:
-    a TransientReason if a later attempt may still succeed."""
-    name = cache_name(url)
-    try:
-        data = download(url, fetch=fetch, sleep=sleep, throttle=throttle, deadline=deadline)
-    except FinalError as error:
-        return str(error)
-    except OSError as error:
-        return TransientReason(f"{type(error).__name__}: {error}")
-    except ValueError as error:
-        return f"{type(error).__name__}: {error}"
+def store(url: str, data: bytes, out_dir: Path) -> str | None:
+    """Returns None once the image is in the bundle, else the reason it is left out."""
     reason = rejection_reason(data)
     if reason:
         return reason
+    name = cache_name(url)
     try:
         atomic_write(out_dir, out_dir / (name + ".url"), url.encode("utf-8"))
         atomic_write(out_dir, out_dir / name, data)
@@ -329,7 +326,84 @@ def fetch_one(url: str, out_dir: Path, fetch, sleep, throttle=None, deadline=mat
     return None
 
 
-def run(exports_dir: Path, fetch=http_get, sleep=time.sleep, clock=time.monotonic) -> dict:
+def bucket_md5() -> dict[str, str]:
+    """The MD5 of every object in Sefaria's bucket, by object name."""
+    digests, query = {}, {"fields": "items(name,md5Hash),nextPageToken", "maxResults": "1000"}
+    deadline, seen_tokens = time.monotonic() + 60, set()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("textimages bucket listing exceeded 60 seconds")
+        with urllib.request.urlopen(f"{LISTING_URL}?{urllib.parse.urlencode(query)}", timeout=min(30, remaining)) as response:
+            page = json.load(response)
+        if not isinstance(page, dict) or not isinstance(page.get("items", []), list):
+            raise ValueError("invalid textimages bucket listing")
+        for item in page.get("items", []):
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ValueError("invalid textimages bucket object")
+            # Composite objects have no MD5 and must be downloaded normally.
+            if "md5Hash" not in item:
+                continue
+            if not isinstance(item["md5Hash"], str):
+                raise ValueError("invalid textimages bucket MD5")
+            digest = base64.b64decode(item["md5Hash"], validate=True)
+            if len(digest) != 16:
+                raise ValueError("invalid textimages bucket MD5 length")
+            digests[item["name"]] = digest.hex()
+        token = page.get("nextPageToken")
+        if token is None:
+            return digests
+        if not isinstance(token, str) or not token or token in seen_tokens:
+            raise ValueError("invalid or repeated textimages bucket page token")
+        seen_tokens.add(token)
+        query["pageToken"] = token
+
+
+def reuse_kept(urls: list[str], kept_dir: Path, out_dir: Path, listing, pool) -> set[str]:
+    """Bundle the kept images that are still byte for byte what the bucket holds."""
+    if not urls or not kept_dir.is_dir() or not any((kept_dir / cache_name(url)).is_file() for url in urls):
+        return set()
+    try:
+        digests = listing()
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f"::warning::could not list the textimages bucket, downloading every image: {error}")
+        return set()
+
+    def reuse(url: str) -> bool:
+        try:
+            data = (kept_dir / cache_name(url)).read_bytes()
+        except OSError:
+            return False
+        request = urllib.parse.urlsplit(encode_for_request(url))
+        # Query parameters can select a specific generation or representation.
+        # Resolve percent escapes exactly once, just as an HTTP request does;
+        # a literal "%20" object is different from an object containing a space.
+        if request.query:
+            return False
+        path = request.path.removeprefix("/")
+        if request.netloc == "storage.googleapis.com":
+            path = path.removeprefix("textimages.sefaria.org/")
+        expected = digests.get(urllib.parse.unquote(path))
+        return hashlib.md5(data).hexdigest() == expected and store(url, data, out_dir) is None
+
+    return {url for url, reused in zip(urls, pool.map(reuse, urls)) if reused}
+
+
+def fetch_one(url: str, out_dir: Path, fetch, sleep, throttle=None, deadline=math.inf) -> str | None:
+    """Returns None on success, else the reason the image is left out:
+    a TransientReason if a later attempt may still succeed."""
+    try:
+        data = download(url, fetch=fetch, sleep=sleep, throttle=throttle, deadline=deadline)
+    except FinalError as error:
+        return str(error)
+    except OSError as error:
+        return TransientReason(f"{type(error).__name__}: {error}")
+    except ValueError as error:
+        return f"{type(error).__name__}: {error}"
+    return store(url, data, out_dir)
+
+
+def run(exports_dir: Path, fetch=http_get, sleep=time.sleep, clock=time.monotonic, listing=bucket_md5) -> dict:
     out_dir = exports_dir / "textimages"
     # Clear before scanning, including when the scan fails. The packager tars
     # the entire tree, so an inability to clear stale files must stop it.
@@ -349,9 +423,10 @@ def run(exports_dir: Path, fetch=http_get, sleep=time.sleep, clock=time.monotoni
 
     deadline = clock() + TIME_BUDGET_SECONDS
     throttle = Throttle(PARALLELISM, clock=clock, sleep=sleep)
-    reasons = {}
-    pending = urls
     with ThreadPoolExecutor(max_workers=PARALLELISM) as pool:
+        reused = reuse_kept(urls, exports_dir.parent / "textimages-cache", out_dir, listing, pool)
+        reasons = dict.fromkeys(reused)
+        pending = [url for url in urls if url not in reused]
         for sweep, pause in enumerate((0, *SWEEP_PAUSE_SECONDS)):
             if sweep:
                 if clock() + pause > deadline:
@@ -368,6 +443,8 @@ def run(exports_dir: Path, fetch=http_get, sleep=time.sleep, clock=time.monotoni
                 break
     failures = [{"url": url, "reason": str(reasons[url])} for url in urls if reasons[url]]
     report = {"attempted": len(urls), "stored": len(urls) - len(failures), "failures": failures}
+    if reused:
+        report["reused"] = len(reused)
     if pending:
         report["transient_failures"] = len(pending)
     return report
@@ -386,7 +463,8 @@ def main() -> int:
         print(f"::warning::could not write textimages report: {error}")
     if "scan_error" in report:
         print(f"::warning::could not scan textimages: {report['scan_error']}")
-    print(f"textimages: attempted={report['attempted']} stored={report['stored']} failed={len(report['failures'])}")
+    print(f"textimages: attempted={report['attempted']} stored={report['stored']} failed={len(report['failures'])} "
+          f"reused={report.get('reused', 0)}")
     for failure in report["failures"]:
         print(f"::warning::textimage not bundled ({failure['reason']}): {failure['url']}")
     transient = report.get("transient_failures", 0)

@@ -76,6 +76,7 @@ services:
     volumes:
       - ./exports:/app/exports
       - ./output:/app/output
+      - ./textimages-cache:/app/textimages-cache
     # Increase shared memory for MongoDB operations
     shm_size: 2gb
 

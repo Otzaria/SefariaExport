@@ -10,6 +10,7 @@
 # Exports and output (generated)
 exports/
 output/
+textimages-cache/
 *.tar.zst
 *.part*
 

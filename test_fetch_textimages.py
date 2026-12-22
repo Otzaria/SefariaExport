@@ -1,3 +1,4 @@
+import base64
 import email.utils
 import hashlib
 import importlib.util
@@ -712,7 +713,192 @@ class RetryPolicyTest(unittest.TestCase):
         self.assertEqual(str(caught.exception), "http 503")
 
 
+class KeptImagesTest(unittest.TestCase):
+    """The previous export's images are used only while the bucket still holds the same bytes."""
+
+    def setUp(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.exports, self.kept = workspace / "exports", workspace / "textimages-cache"
+        self.exports.mkdir()
+        self.kept.mkdir()
+
+    def keep(self, url, data):
+        (self.kept / fetch_textimages.cache_name(url)).write_bytes(data)
+
+    def export(self, listing, *urls):
+        """The report, and the images that were still downloaded."""
+        book_fixture(self.exports, *urls)
+        downloaded, out = [], io.StringIO()
+
+        def fetch(url):
+            downloaded.append(url)
+            return PNG
+
+        with redirect_stdout(out):
+            report = fetch_textimages.run(self.exports, fetch=fetch, listing=listing)
+        return report, sorted(downloaded), out.getvalue()
+
+    def test_only_an_image_the_server_changed_or_no_longer_lists_is_downloaded(self):
+        plain, encoded, changed, unlisted = (
+            "https://textimages.sefaria.org/a/same.png",
+            "https://storage.googleapis.com/textimages.sefaria.org/a/%D7%90%20b.png",
+            "https://textimages.sefaria.org/changed.png", "https://textimages.sefaria.org/unlisted.png")
+        kept = raster_bytes("PNG", "red")
+        for url in (plain, encoded, changed, unlisted):
+            self.keep(url, kept)
+        md5 = hashlib.md5(kept).hexdigest()
+        listing = {"a/same.png": md5, "a/\u05d0 b.png": md5, "changed.png": hashlib.md5(PNG).hexdigest()}
+        report, downloaded, _ = self.export(lambda: listing, plain, encoded, changed, unlisted)
+        self.assertEqual(downloaded, [changed, unlisted])
+        self.assertEqual(report, {"attempted": 4, "stored": 4, "failures": [], "reused": 2})
+        bundle = self.exports / "textimages"
+        for url, data in ((plain, kept), (encoded, kept), (changed, PNG), (unlisted, PNG)):
+            name = fetch_textimages.cache_name(url)
+            self.assertEqual((bundle / name).read_bytes(), data)
+            self.assertEqual((bundle / (name + ".url")).read_text(encoding="utf-8"), url)
+
+    def test_percent_escaped_names_never_reuse_a_different_literal_object(self):
+        url = "https://textimages.sefaria.org/a%20b.png"
+        kept = raster_bytes("PNG", "red")
+        self.keep(url, kept)
+        report, downloaded, _ = self.export(lambda: {
+            "a%20b.png": hashlib.md5(kept).hexdigest(),
+            "a b.png": hashlib.md5(PNG).hexdigest(),
+        }, url)
+        self.assertEqual(downloaded, [url])
+        self.assertNotIn("reused", report)
+
+    def test_a_generation_query_is_downloaded_even_if_the_current_object_matches(self):
+        url = "https://textimages.sefaria.org/a.png?generation=123"
+        self.keep(url, PNG)
+        report, downloaded, _ = self.export(lambda: {
+            "a.png": hashlib.md5(PNG).hexdigest(),
+            "a.png?generation=123": hashlib.md5(PNG).hexdigest(),
+        }, url)
+        self.assertEqual(downloaded, [url])
+        self.assertNotIn("reused", report)
+
+    def test_an_empty_cache_does_not_need_a_bucket_listing(self):
+        report, downloaded, _ = self.export(lambda: self.fail("listed empty cache"),
+                                             "https://textimages.sefaria.org/a.png")
+        self.assertEqual(report["stored"], 1)
+        self.assertEqual(len(downloaded), 1)
+
+    def test_malformed_bucket_responses_fall_back_to_downloads(self):
+        url = "https://textimages.sefaria.org/a.png"
+        self.keep(url, PNG)
+        for page in ([], {"items": None}, {"items": [{}]},
+                     {"items": [{"name": "a.png", "md5Hash": 12}]},
+                     {"items": [{"name": "a.png", "md5Hash": "YQ=="}]},
+                     {"items": [{"name": "a.png", "md5Hash": "?"}]}):
+            with self.subTest(page=page), patch.object(fetch_textimages.urllib.request, "urlopen",
+                                                       return_value=io.BytesIO(json.dumps(page).encode())):
+                report, downloaded, out = self.export(fetch_textimages.bucket_md5, url)
+                self.assertEqual(downloaded, [url])
+                self.assertEqual(report["stored"], 1)
+                self.assertIn("::warning::", out)
+
+    def test_repeated_page_tokens_stop_listing_and_fall_back_to_downloads(self):
+        url = "https://textimages.sefaria.org/a.png"
+        self.keep(url, PNG)
+        def response(*args, **kwargs):
+            return io.BytesIO(b'{"nextPageToken":"same"}')
+        with patch.object(fetch_textimages.urllib.request, "urlopen", side_effect=response) as request:
+            report, downloaded, out = self.export(fetch_textimages.bucket_md5, url)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(downloaded, [url])
+        self.assertIn("::warning::", out)
+
+    def test_a_kept_image_is_validated_like_a_downloaded_one(self):
+        url, broken = "https://textimages.sefaria.org/a.png", PNG[:-1]
+        self.keep(url, broken)
+        report, downloaded, _ = self.export(lambda: {"a.png": hashlib.md5(broken).hexdigest()}, url)
+        self.assertEqual(downloaded, [url])
+        self.assertNotIn("reused", report)
+
+    def test_without_a_listing_every_image_is_downloaded(self):
+        def listing():
+            raise OSError("bucket unavailable")
+
+        url = "https://textimages.sefaria.org/a.png"
+        self.keep(url, PNG)
+        report, downloaded, out = self.export(listing, url)
+        self.assertEqual(downloaded, [url])
+        self.assertEqual(report["stored"], 1)
+        self.assertIn("::warning::", out)
+
+    def test_without_kept_images_the_bucket_is_not_listed(self):
+        self.kept.rmdir()
+        self.assertEqual(self.export(lambda: self.fail("listed"), "https://textimages.sefaria.org/a.png")[0]["stored"], 1)
+
+    def test_the_bucket_is_listed_to_its_last_page(self):
+        queries = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                queries.append(self.path)
+                second = "pageToken=n%2B1" in self.path
+                page = {"items": [{"name": "b.png", "md5Hash": base64.b64encode(b"\x02" * 16).decode()}, {"name": "composite"}]} \
+                    if second else {"nextPageToken": "n+1", "items": [
+                        {"name": "a.png", "md5Hash": base64.b64encode(b"\x01" * 16).decode()}]}
+                body = json.dumps(page).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        with patch.dict(os.environ, {"no_proxy": "127.0.0.1"}), \
+                patch.object(fetch_textimages, "LISTING_URL", f"http://127.0.0.1:{server.server_port}/o"):
+            self.assertEqual(fetch_textimages.bucket_md5(), {"a.png": "01" * 16, "b.png": "02" * 16})
+        self.assertEqual(len(queries), 2)
+
+
 class PipelineTest(unittest.TestCase):
+    def test_the_previous_images_are_restored_in_the_background_before_the_export(self):
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        restore = workflow.index("- name: Restore the previous export's images (background)\n")
+        self.assertLess(workflow.index("- name: Resolve the exact previous immutable release\n"), restore)
+        self.assertLess(restore, workflow.index("- name: Run export pipeline via Docker Compose\n"))
+        step = workflow[restore:workflow.index("- name:", restore + 1)]
+        self.assertIn("if: steps.previous.outputs.tag != ''", step)
+        # Compose would create a missing mount point as root, and the restore could not write to it.
+        self.assertIn("mkdir -p textimages-cache\n", step)
+        self.assertIn('nohup bash ./restore_textimages.sh "$PREVIOUS_TAG" > textimages-restore.log 2>&1 &', step)
+        self.assertIn("- ./textimages-cache:/app/textimages-cache\n", (ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+        self.assertIn("textimages-cache/\n", (ROOT / ".dockerignore").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("zstd") and shutil.which("bash") and os.name == "posix", "needs bash, tar and zstd")
+    def test_the_restore_takes_only_the_images_out_of_a_split_archive(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("json/book.json", "textimages/abc", "textimages/abc.url"):
+            (root / "exports" / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / "exports" / name).write_text(name, encoding="utf-8")
+        assets = root / "assets"
+        assets.mkdir()
+        subprocess.run("tar -cf - -C exports . | zstd -q | split -b 100 -d -a 2 - assets/sefaria-exports-T.tar.zst.part-",
+                       shell=True, cwd=root, check=True)
+        self.assertGreater(len(list(assets.iterdir())), 1)
+        (root / "gh").write_text(f"""#!/usr/bin/env bash
+[ "$1 $2 $3 $4 $5" = "release download T --repo o/r" ] || exit 9
+while [ "$1" != --dir ]; do shift; done
+cp {assets}/* "$2"
+""", encoding="utf-8")
+        (root / "gh").chmod(0o755)
+        (root / "textimages-cache").mkdir()
+        subprocess.run(["bash", str(ROOT / "restore_textimages.sh"), "T"], cwd=root, check=True, env={
+            **os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r"})
+        self.assertEqual({p.name: p.read_text(encoding="utf-8") for p in (root / "textimages-cache").iterdir()},
+                         {"abc": "textimages/abc", "abc.url": "textimages/abc.url"})
+
     def test_images_are_fetched_after_the_manifest_and_before_the_archive(self):
         entrypoint = (ROOT / "entrypoint.sh").read_text(encoding="utf-8")
         self.assertLess(entrypoint.index("./15a_generate_manifest.sh"), entrypoint.index("./16a_fetch_textimages.sh"))
