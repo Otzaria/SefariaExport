@@ -152,6 +152,68 @@ class ReconcileDownstreamTest(unittest.TestCase):
                 self.assertEqual("rerun:2", result)
                 self.assertEqual(["run", "rerun", "987", "-R", "Otzaria/otzaria-library"], calls[-1])
 
+    @mock.patch.object(reconciler, "gh_lines")
+    @mock.patch.object(reconciler, "verify_local_release")
+    def test_shutdown_evidence_is_attempt_scoped_and_stops_reading_once_found(self, verify, gh):
+        gh.side_effect = [["55", "56", "57"], ["canceled"],
+                          ["THE RUNNER HAS RECEIVED A SHUTDOWN SIGNAL"], []]
+        release = self.release()
+        result = reconciler.reconcile_one("Otzaria/SefariaExport", release, {
+            release.root_title: [self.root_run(conclusion="cancelled", attempt=2)]
+        })
+        self.assertEqual("rerun:3", result)
+        self.assertEqual(4, gh.call_count)  # jobs, two annotation lists, rerun
+        for call in gh.call_args_list[:-1]:
+            self.assertIn("--paginate", call.args[0])
+        self.assertIn("/attempts/2/jobs?per_page=100", gh.call_args_list[0].args[0][2])
+        self.assertFalse(any("/check-runs/57/" in " ".join(call.args[0]) for call in gh.call_args_list))
+        verify.assert_called_once()
+
+    @mock.patch.object(reconciler, "gh_lines")
+    @mock.patch.object(reconciler, "verify_local_release")
+    def test_runner_loss_at_the_attempt_limit_is_not_rerun(self, verify, gh):
+        gh.side_effect = [["55"], ["lost communication with the server"]]
+        release = self.release()
+        with self.assertRaises(reconciler.ExhaustedIntent):
+            reconciler.reconcile_one("Otzaria/SefariaExport", release, {
+                release.root_title: [self.root_run(conclusion="cancelled", attempt=3)]
+            })
+        self.assertFalse(any(call.args[0][0] == "run" for call in gh.call_args_list))
+        verify.assert_not_called()
+
+    @mock.patch.object(reconciler, "gh_lines")
+    @mock.patch.object(reconciler, "verify_local_release")
+    def test_manual_rerun_is_observed_again_without_remembering_the_old_cancellation(self, verify, gh):
+        release = self.release()
+        with mock.patch("builtins.print"):
+            for attempt, notes, expected in ((1, ["The operation was canceled."], "cancelled:by operator"),
+                                             (2, ["lost communication with the server"], "rerun:3")):
+                gh.side_effect = [["55"], notes, []]
+                result = reconciler.reconcile_one("Otzaria/SefariaExport", release, {
+                    release.root_title: [self.root_run(conclusion="cancelled", attempt=attempt)]
+                })
+                self.assertEqual(expected, result)
+        verify.assert_called_once()
+        for state in (self.root_run(status="in_progress", conclusion=None, attempt=3),
+                      self.root_run(attempt=3)):
+            gh.reset_mock()
+            reconciler.reconcile_one("Otzaria/SefariaExport", release, {release.root_title: [state]})
+            gh.assert_not_called()
+
+    @mock.patch.object(reconciler, "gh_lines")
+    @mock.patch.object(reconciler, "verify_local_release")
+    def test_an_unreadable_later_annotation_list_does_not_authorize_a_rerun(self, verify, gh):
+        gh.side_effect = [["55", "56"], ["The operation was canceled."],
+                          reconciler.ReconcileError("HTTP 502")]
+        release = self.release()
+        with mock.patch("builtins.print"):
+            result = reconciler.reconcile_one("Otzaria/SefariaExport", release, {
+                release.root_title: [self.root_run(conclusion="cancelled")]
+            })
+        self.assertEqual("cancelled:by operator", result)
+        verify.assert_not_called()
+        self.assertFalse(any(call.args[0][0] == "run" for call in gh.call_args_list))
+
     @mock.patch.object(reconciler, "verify_local_release")
     def test_exhausted_or_duplicate_roots_fail_closed(self, verify):
         release = self.release()
