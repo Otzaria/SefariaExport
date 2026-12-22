@@ -2028,6 +2028,10 @@ def main() -> int:
         print(f"\n{'='*60}\n▶️  Running versions export (multi-version titles, Hebrew + JSON only)\n{'='*60}")
         versions_stats = recorder.run(stage, run_versions_export_he_only, ex)
 
+        # Collapse `json/<cat>/<book>/Hebrew/` -> `json/<cat>/<book>/` to match
+        # the layout the SefariaSqlite generator expects.
+        flatten_hebrew_dirs(export_base)
+
         # E21: merged/versions already know whether a title was lost, and
         # nothing after them can make it good. The run used to spend ~9 more
         # minutes on links/schemas/TOC before failing anyway (run
@@ -2041,6 +2045,11 @@ def main() -> int:
                   f"to run them anyway and collect every failure (the run still "
                   f"exits 1).", flush=True)
         else:
+            # Nothing writes to json/ any more: the entrypoint starts packing it
+            # while the links are exported.
+            if not lost and os.environ.get("TEXTS_FINAL"):
+                Path(os.environ["TEXTS_FINAL"]).touch()
+
             stage = "links"
             print(f"\n{'='*60}\n▶️  Running export_links (extended)...\n{'='*60}")
             links_stats = recorder.run(stage, run_links_export_extended)
@@ -2072,10 +2081,6 @@ def main() -> int:
                 print(f"⚠️  could not write the partial export report: {report_exc}")
         recorder.write()
         return 1
-
-    # Collapse `json/<cat>/<book>/Hebrew/` -> `json/<cat>/<book>/` to match
-    # the layout the SefariaSqlite generator expects.
-    flatten_hebrew_dirs(export_base)
 
     # On an early stop the report is still complete for what ran, and says
     # outright which stages did not (no `links` section, no fake success).

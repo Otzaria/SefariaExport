@@ -270,23 +270,32 @@ def cmd_step(name: str, argv: list[str], disk_paths: list[str]) -> int:
     disk_before = disk_usage(disk_paths)
     start = time.time()
     start_mono = time.monotonic()
+    child = None
+    pending_signal = None
+
+    def forward(signum, _frame):
+        nonlocal pending_signal
+        if child is None:
+            pending_signal = signum
+        else:
+            try:
+                child.send_signal(signum)
+            except OSError:
+                pass
+
+    # The command can start before Popen returns. Install handlers first so
+    # cancellation in that window still reaps it and records its exit status.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, forward)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         child = subprocess.Popen(argv)
     except OSError as error:
         print(f"perf_report step {name}: cannot start {argv[0]}: {error}", file=sys.stderr)
         status, rusage = 127 << 8, None
     else:
-        def forward(signum, _frame):
-            try:
-                child.send_signal(signum)
-            except OSError:
-                pass
-
-        for signum in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(signum, forward)
-        # Ctrl-C reaches the child through the terminal's process group; the
-        # wrapper must outlive it to record the interrupted step.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if pending_signal is not None:
+            forward(pending_signal, None)
         while True:
             try:
                 _, status, rusage = os.wait4(child.pid, 0)
@@ -531,6 +540,8 @@ def build_report(directory: Path, exit_status: int | None) -> dict:
     cgroup_now = read_cgroup() or {}
     failed = [s["name"] for s in steps if s.get("exit_status")]
     overheads = [s["wrapper_overhead_s"] for s in steps if s.get("wrapper_overhead_s") is not None]
+    first_start = min((s["start"] for s in steps), default=None)
+    last_end = max((s["end"] for s in steps), default=None)
     report = {
         "schema": SCHEMA,
         "generated": round(time.time(), 3),
@@ -549,8 +560,11 @@ def build_report(directory: Path, exit_status: int | None) -> dict:
             "steps": len(steps),
             "steps_wall_s": round(sum(s.get("wall_s") or 0 for s in steps), 3),
             "steps_cpu_s": round(sum(s.get("cpu_s") or 0 for s in steps), 3),
-            "first_start": min((s["start"] for s in steps), default=None),
-            "last_end": max((s["end"] for s in steps), default=None),
+            # Summed step wall time double-counts overlapping archive/export
+            # work. Keep that statistic, but show the actual pipeline span.
+            "elapsed_wall_s": round(last_end - first_start, 3) if steps else 0,
+            "first_start": first_start,
+            "last_end": last_end,
         },
         "peaks": {
             "disk": overall.get("disk"),
@@ -651,7 +665,8 @@ def render_summary(report: dict | None, jobs: dict | None, job_name: str | None,
         status = "complete" if report.get("complete") else f"FAILED (exit {report.get('exit_status')})"
         totals = report.get("totals", {})
         lines.append(f"Container pipeline: **{status}** — {totals.get('steps')} steps, "
-                     f"{_dur(totals.get('steps_wall_s'))} wall, {_dur(totals.get('steps_cpu_s'))} CPU "
+                     f"{_dur(totals.get('elapsed_wall_s', totals.get('steps_wall_s')))} wall, "
+                     f"{_dur(totals.get('steps_cpu_s'))} CPU "
                      f"on {report.get('host', {}).get('nproc')} CPUs.")
         if report.get("failed_steps"):
             lines.append(f"Failed step(s): `{'`, `'.join(report['failed_steps'])}`")

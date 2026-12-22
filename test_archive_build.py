@@ -32,6 +32,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -247,6 +248,122 @@ class DeterministicArchiveTest(unittest.TestCase):
                                       capture_output=True, check=True).stdout
             self.assertEqual(hashlib.sha256(expected).hexdigest(), _sha(Path(workspace) / ARCHIVE))
             self.assertRegex(result.stdout, r"⏱️ tar \| zstd: wall \d+s, CPU user \d+s sys \d+s")
+
+
+@unittest.skipUnless(HAVE_BASH and HAVE_ZSTD and GNU_TAR,
+                     "needs bash, zstd and a GNU tar that supports --sort=name")
+class PackingBesideTheExportTest(unittest.TestCase):
+    """With EXPORT_FINAL set the archive is started while the export still
+    writes what sorts after json/."""
+
+    LATE = ("links", "metadata", "schemas", "textimages", "json-", "json2", "line\nbreak")
+    EXTRA = (" leading\tfile", "-C", "line\nbreak", "json-/late\nfile", "json2/book")
+
+    def _extra_tree(self, exports):
+        for name in self.EXTRA:
+            path = exports / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"extra member")
+
+    def _start(self, workspace):
+        exports = _make_tree(workspace)
+        self._extra_tree(exports)
+        waiting = Path(workspace) / "waiting"
+        waiting.mkdir()
+        for name in self.LATE:
+            (exports / name).rename(waiting / name)
+        final = Path(workspace) / "export.final"
+        process = subprocess.Popen(
+            ["bash", str(SCRIPT_17)], cwd=str(workspace), text=True,
+            env=_env(workspace, EXPORT_FINAL=str(final)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.assertTrue(any("json/ first" in line for line in iter(process.stdout.readline, "")))
+        return exports, waiting, final, process
+
+    def test_the_archive_is_the_one_a_finished_tree_gives(self):
+        with tempfile.TemporaryDirectory() as whole, tempfile.TemporaryDirectory() as workspace:
+            self._extra_tree(_make_tree(whole))
+            self.assertEqual(0, _build(whole, _env(whole)).returncode)
+            exports, waiting, final, process = self._start(workspace)
+            time.sleep(1)
+            for name in self.LATE:
+                (waiting / name).rename(exports / name)
+            final.touch()
+            out, err = process.communicate(timeout=60)
+            self.assertEqual(0, process.returncode, err)
+            self.assertIn("✅ Archive created", out)
+            self.assertEqual(_sha(Path(whole) / ARCHIVE), _sha(Path(workspace) / ARCHIVE))
+
+    def test_a_text_that_changed_after_it_was_packed_stops_the_step(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            exports, _waiting, final, process = self._start(workspace)
+            time.sleep(1)
+            (exports / "json/alpha/x.json").write_bytes(b"written again")
+            final.touch()
+            out, err = process.communicate(timeout=60)
+            self.assertNotEqual(0, process.returncode)
+            self.assertIn("changed while", err)
+            self.assertNotIn("✅ Archive created", out)
+            self.assertFalse((Path(workspace) / ARCHIVE).exists())
+            self.assertFalse(list(Path(workspace).glob(".*.tar.zst.*")))
+
+    def test_same_size_rewrite_with_restored_mtime_stops_the_step(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            exports, _, final, process = self._start(workspace)
+            time.sleep(0.1)
+            path = exports / "json/alpha/x.json"
+            before = path.stat()
+            path.write_bytes(b"x" * before.st_size)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            final.touch()
+            out, err = process.communicate(timeout=10)
+            self.assertNotEqual(0, process.returncode)
+            self.assertIn("changed while", err)
+            self.assertFalse((Path(workspace) / ARCHIVE).exists())
+            self.assertFalse(list(Path(workspace).glob(".*.tar.zst.*")))
+
+    def test_either_failed_pipeline_process_stops_without_the_final_marker(self):
+        for failing in ("tar", "zstd"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as workspace:
+                _make_tree(workspace)
+                bindir = Path(workspace) / "shim-bin"
+                if failing == "tar":
+                    body = ("#!/bin/sh\n"
+                            'for arg in "$@"; do [ "$arg" = -T ] && exit 7; done\n'
+                            f'exec "{shutil.which(GNU_TAR)}" "$@"\n')
+                    _write_shim(bindir, "tar", body)
+                    _write_shim(bindir, "gtar", body)
+                else:
+                    _write_shim(bindir, "zstd", "#!/bin/sh\nexit 7\n")
+                result = subprocess.run(["bash", str(SCRIPT_17)], cwd=workspace,
+                                        env=_env(workspace, bindir, EXPORT_FINAL=str(Path(workspace) / "never")),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse((Path(workspace) / ARCHIVE).exists())
+                self.assertFalse(list(Path(workspace).glob(".*.tar.zst.*")))
+
+
+class StablePrefixSnapshotTest(unittest.TestCase):
+    def test_late_tree_replacement_does_not_change_the_early_snapshot_or_statistics(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            exports = _make_tree(workspace)
+            def summary():
+                return subprocess.run(["python3", str(ROOT / "archive_overlap.py"), "summary"],
+                                      cwd=workspace, check=True, capture_output=True, text=True).stdout.split()
+            before = summary()
+            for name in ("links", "metadata", "schemas", "textimages"):
+                shutil.rmtree(exports / name)
+            for name in ("json-/late", "json2/late", "metadata/new-report.json"):
+                path = exports / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"still being written")
+            self.assertEqual(before, summary())
+            stable = [data for name, data in FILES.items() if name.split("/")[0].encode() <= b"json"]
+            self.assertEqual([len(stable), sum(map(len, stable))], list(map(int, before[1:])))
 
 
 class FallbackTest(unittest.TestCase):

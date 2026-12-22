@@ -83,8 +83,16 @@ else
   }
 fi
 
-# Verify that the exports directory contains files
-FILE_COUNT=$(find exports -type f 2>/dev/null | wc -l)
+# The late trees are still being replaced during an overlapping export. Do
+# not walk them even for diagnostics until EXPORT_FINAL exists.
+OVERLAP_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/archive_overlap.py"
+if [ -n "${EXPORT_FINAL:-}" ]; then
+  EARLY_SUMMARY="$(python3 "$OVERLAP_HELPER" summary)"
+  read -r PACKED_FIRST FILE_COUNT EXPORT_BYTES <<< "$EARLY_SUMMARY"
+else
+  PACKED_FIRST=""
+  FILE_COUNT=$(find exports -type f 2>/dev/null | wc -l)
+fi
 echo "📊 Found ${FILE_COUNT} files in exports/"
 
 if [ "${FILE_COUNT}" -eq 0 ]; then
@@ -290,8 +298,40 @@ else
   TAR_LABEL="plain tar"
 fi
 
-EXPORT_BYTES=$(dir_size_bytes exports)
-echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) from exports/ at zstd ${ZSTD_FLAGS[*]}, ${WORKERS_LABEL} workers, ${TAR_LABEL}..."
+# Pack only the final prefix before the export barrier. NUL-delimited names
+# preserve arbitrary filenames; the helper also notices tar failures while
+# waiting. Its stat snapshot is portable to both Linux and macOS.
+FIRST_LABEL=""
+packed_first() {
+  [ -z "${EXPORT_FINAL:-}" ] || python3 "$OVERLAP_HELPER" snapshot
+}
+pack() {
+  if [ -n "${EXPORT_FINAL:-}" ]; then
+    python3 "$OVERLAP_HELPER" stream "$EXPORT_FINAL" "${TAR_CMD[@]}" \
+      -cf - -C exports --no-recursion . --recursion --null --verbatim-files-from -T - \
+      --compressor zstd "${ZSTD_FLAGS[@]}" -T"${WORKERS}" --no-progress -f -o "${PARTIAL}"
+  else
+    "${TAR_CMD[@]}" -cf - -C exports . |
+      zstd "${ZSTD_FLAGS[@]}" -T"${WORKERS}" --no-progress -f -o "${PARTIAL}"
+  fi
+}
+if [ -n "${EXPORT_FINAL:-}" ]; then
+  FIRST_LABEL=" json/ first."
+fi
+# Only promote a successfully validated archive. A failed export or compressor
+# must leave neither a publishable archive nor a large partial file behind.
+if [ -e "$COMBINED" ]; then
+  echo "❌ Archive already exists: $COMBINED" >&2
+  exit 1
+fi
+PARTIAL="$(mktemp ".${COMBINED}.XXXXXX")"
+trap 'rm -f "$PARTIAL"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+if [ -z "${EXPORT_FINAL:-}" ]; then
+  EXPORT_BYTES=$(dir_size_bytes exports)
+fi
+echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) from exports/ at zstd ${ZSTD_FLAGS[*]}, ${WORKERS_LABEL} workers, ${TAR_LABEL}...${FIRST_LABEL}"
 # bash's `time` keyword reports the pipeline's own wall and CPU (user+sys of
 # tar and every zstd thread) — logged so a runner A/B can compare CPU, not only
 # a wall time a noisy neighbour can skew.  Its report goes to the group's
@@ -300,11 +340,16 @@ echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) fro
 TIMEFORMAT='⏱️ tar | zstd: wall %0Rs, CPU user %0Us sys %0Ss'
 SECONDS=0
 {
-  time "${TAR_CMD[@]}" -cf - -C exports . 2>&3 |
-    zstd "${ZSTD_FLAGS[@]}" -T"${WORKERS}" --no-progress -o "${COMBINED}" 2>&3
+  time pack 2>&3
 } 3>&2 2>&1
 ELAPSED=${SECONDS}
+if [ "${PACKED_FIRST}" != "$(packed_first)" ]; then
+  echo "❌ exports/json changed while it was being packed" >&2
+  exit 1
+fi
 
+mv "$PARTIAL" "$COMBINED"
+EXPORT_BYTES=$(dir_size_bytes exports)
 ARCHIVE_BYTES=$(file_size_bytes "${COMBINED}")
 RATIO=$(awk -v a="${ARCHIVE_BYTES}" -v e="${EXPORT_BYTES}" 'BEGIN{printf "%.2f", (e > 0 ? a * 100 / e : 0)}')
 echo "✅ Archive created: ${COMBINED} — $(human_size "${ARCHIVE_BYTES}") (${RATIO}% of exports/) in ${ELAPSED}s"
