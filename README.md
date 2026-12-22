@@ -116,7 +116,7 @@ bash 16_drop_db.sh
 bash 16a_fetch_textimages.sh
 ```
 
-12) Build and post-process archives
+12) Build and post-process archives. The Docker entrypoint starts compression at low CPU priority once the books are final, overlapping it with the links export. It waits for every remaining export step and image download before packing the rest. A changed book or a failed step discards the partial archive and stops publication. Running step 17 by itself still packs a finished tree.
 ```
 bash 17_build_combined_archive.sh
 # Optional content processing helpers:

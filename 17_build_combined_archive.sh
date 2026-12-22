@@ -83,8 +83,16 @@ else
   }
 fi
 
-# Verify that the exports directory contains files
-FILE_COUNT=$(find exports -type f 2>/dev/null | wc -l)
+# The late trees are still being replaced during an overlapping export. Do
+# not walk them even for diagnostics until EXPORT_FINAL exists.
+OVERLAP_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/archive_overlap.py"
+if [ -n "${EXPORT_FINAL:-}" ]; then
+  EARLY_SUMMARY="$(python3 "$OVERLAP_HELPER" summary)"
+  read -r PACKED_FIRST FILE_COUNT EXPORT_BYTES <<< "$EARLY_SUMMARY"
+else
+  PACKED_FIRST=""
+  FILE_COUNT=$(find exports -type f 2>/dev/null | wc -l)
+fi
 echo "📊 Found ${FILE_COUNT} files in exports/"
 
 if [ "${FILE_COUNT}" -eq 0 ]; then
@@ -290,33 +298,39 @@ else
   TAR_LABEL="plain tar"
 fi
 
-# With EXPORT_FINAL set the export is still running: only what sorts up to
-# json/ is final, and the rest is there once that file exists.  tar reads the
-# names below as it goes, so the texts, most of the work, are compressed in the
-# meantime.  The order is the one --sort=name gives the whole tree, so the bytes
-# are the same.
-TAR_INPUT=(.)
+# Pack only the final prefix before the export barrier. NUL-delimited names
+# preserve arbitrary filenames; the helper also notices tar failures while
+# waiting. Its stat snapshot is portable to both Linux and macOS.
 FIRST_LABEL=""
+packed_first() {
+  [ -z "${EXPORT_FINAL:-}" ] || python3 "$OVERLAP_HELPER" snapshot
+}
+pack() {
+  if [ -n "${EXPORT_FINAL:-}" ]; then
+    python3 "$OVERLAP_HELPER" stream "$EXPORT_FINAL" "${TAR_CMD[@]}" \
+      -cf - -C exports --no-recursion . --recursion --null --verbatim-files-from -T - \
+      --compressor zstd "${ZSTD_FLAGS[@]}" -T"${WORKERS}" --no-progress -f -o "${PARTIAL}"
+  else
+    "${TAR_CMD[@]}" -cf - -C exports . |
+      zstd "${ZSTD_FLAGS[@]}" -T"${WORKERS}" --no-progress -f -o "${PARTIAL}"
+  fi
+}
 if [ -n "${EXPORT_FINAL:-}" ]; then
-  TAR_INPUT=(--no-recursion . --recursion -T -)
   FIRST_LABEL=" json/ first."
 fi
-names_to_pack() {
-  [ -n "${EXPORT_FINAL:-}" ] || return 0
-  top_level | LC_ALL=C awk '$0 <= "./json"'
-  until [ -e "${EXPORT_FINAL}" ]; do sleep 1; done
-  top_level | LC_ALL=C awk '$0 > "./json"'
-}
-top_level() {
-  (cd exports && find . -mindepth 1 -maxdepth 1) | LC_ALL=C sort
-}
-packed_first() {
-  [ -z "${EXPORT_FINAL:-}" ] ||
-    find exports -mindepth 1 -printf '%P %s %C@\n' | LC_ALL=C awk '$0 < "json0"' | LC_ALL=C sort | sha256sum
-}
-
-PACKED_FIRST="$(packed_first)"
-EXPORT_BYTES=$(dir_size_bytes exports)
+# Only promote a successfully validated archive. A failed export or compressor
+# must leave neither a publishable archive nor a large partial file behind.
+if [ -e "$COMBINED" ]; then
+  echo "❌ Archive already exists: $COMBINED" >&2
+  exit 1
+fi
+PARTIAL="$(mktemp ".${COMBINED}.XXXXXX")"
+trap 'rm -f "$PARTIAL"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+if [ -z "${EXPORT_FINAL:-}" ]; then
+  EXPORT_BYTES=$(dir_size_bytes exports)
+fi
 echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) from exports/ at zstd ${ZSTD_FLAGS[*]}, ${WORKERS_LABEL} workers, ${TAR_LABEL}...${FIRST_LABEL}"
 # bash's `time` keyword reports the pipeline's own wall and CPU (user+sys of
 # tar and every zstd thread) — logged so a runner A/B can compare CPU, not only
@@ -326,8 +340,7 @@ echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) fro
 TIMEFORMAT='⏱️ tar | zstd: wall %0Rs, CPU user %0Us sys %0Ss'
 SECONDS=0
 {
-  time names_to_pack | "${TAR_CMD[@]}" -cf - -C exports "${TAR_INPUT[@]}" 2>&3 |
-    zstd "${ZSTD_FLAGS[@]}" -T"${WORKERS}" --no-progress -o "${COMBINED}" 2>&3
+  time pack 2>&3
 } 3>&2 2>&1
 ELAPSED=${SECONDS}
 if [ "${PACKED_FIRST}" != "$(packed_first)" ]; then
@@ -335,6 +348,7 @@ if [ "${PACKED_FIRST}" != "$(packed_first)" ]; then
   exit 1
 fi
 
+mv "$PARTIAL" "$COMBINED"
 EXPORT_BYTES=$(dir_size_bytes exports)
 ARCHIVE_BYTES=$(file_size_bytes "${COMBINED}")
 RATIO=$(awk -v a="${ARCHIVE_BYTES}" -v e="${EXPORT_BYTES}" 'BEGIN{printf "%.2f", (e > 0 ? a * 100 / e : 0)}')

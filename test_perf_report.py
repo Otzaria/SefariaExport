@@ -175,6 +175,38 @@ class MarksAndReportTest(_TempDirTest):
         self.assertIsNotNone(report["overhead"]["sampler_cpu_s"])
         self.assertIn("disk", report["steps"][0]["sampled"])
 
+    def test_a_signal_during_popen_still_reaps_and_records_the_child(self):
+        code = """
+import os, signal, subprocess, sys
+import perf_report
+start = subprocess.Popen
+def interrupted_start(argv):
+    child = start(argv)
+    os.kill(os.getpid(), signal.SIGTERM)
+    return child
+subprocess.Popen = interrupted_start
+sys.exit(perf_report.cmd_step('startup-cancel', [sys.executable, '-c', 'import time; time.sleep(2)'], []))
+"""
+        result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(143, result.returncode, result.stderr)
+        self.assertEqual(["startup-cancel"], [step["name"] for step in self.steps()])
+        self.assertEqual(143, self.steps()[0]["exit_status"])
+
+    def test_overlapping_steps_report_elapsed_time_without_double_counting(self):
+        self.perf.mkdir(parents=True)
+        records = [
+            {"name": "export", "start": 100, "end": 110, "wall_s": 10, "exit_status": 0},
+            {"name": "archive", "start": 105, "end": 115, "wall_s": 10, "exit_status": 0},
+        ]
+        (self.perf / "steps.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+        report = perf_report.build_report(self.perf, 0)
+        self.assertEqual(20, report["totals"]["steps_wall_s"])
+        self.assertEqual(15, report["totals"]["elapsed_wall_s"])
+        summary = perf_report.render_summary(report, None, None)
+        self.assertIn("15.0 s wall", summary)
+        self.assertNotIn("20.0 s wall", summary)
+
 
 class SummaryTest(unittest.TestCase):
     def test_summary_renders_steps_stages_and_host_steps(self):
@@ -221,7 +253,7 @@ class EntrypointAccountingTest(unittest.TestCase):
     def run_pipeline(self, failing=None, extra_env=None, scripts=None):
         tmp = Path(tempfile.mkdtemp(prefix="entrypoint-test-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        for name in ("entrypoint.sh", "perf_report.py", "record_environment.py"):
+        for name in ("entrypoint.sh", "perf_report.py", "record_environment.py", "archive_overlap.py"):
             shutil.copy(ROOT / name, tmp / name)
         failing = failing or {}
         for name in self.STEPS:
@@ -278,6 +310,26 @@ class EntrypointAccountingTest(unittest.TestCase):
         })
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(["16a_fetch_textimages", "17_build_combined_archive", "18_split_archive"], ran[-3:])
+
+    def test_an_export_failure_reaps_the_archive_and_its_descendants(self):
+        until = 'for i in $(seq 100); do [ -e packing ] && break; sleep 0.05; done; [ -e packing ] || exit 8'
+        tmp, result, ran = self.run_pipeline(failing={"14_run_exports": 7}, scripts={
+            "14_run_exports": 'touch "$TEXTS_FINAL"\n' + until,
+            "17_build_combined_archive":
+                'sleep 300 &\necho $! > archive-child.pid\necho $$ > archive-shell.pid\n'
+                'touch packing\nwait\n',
+        })
+        self.assertEqual(7, result.returncode, result.stderr)
+        self.assertNotIn("18_split_archive", ran)
+        for filename in ("archive-child.pid", "archive-shell.pid"):
+            pid = int((tmp / filename).read_text())
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                                   capture_output=True, text=True).stdout.strip()
+            # Linux can briefly retain an orphan zombie until init reaps it.
+            self.assertTrue(not state or state.startswith("Z"), f"live archive process {pid}: {state}")
+        report = json.loads((tmp / "output/performance/performance_report.json").read_text())
+        self.assertEqual(7, report["exit_status"])
+        self.assertIn("17_build_combined_archive", [step["name"] for step in report["steps"]])
 
     def test_a_failed_archive_stops_before_the_split(self):
         tmp, result, ran = self.run_pipeline(failing={"17_build_combined_archive": 5})

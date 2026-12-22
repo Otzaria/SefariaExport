@@ -392,7 +392,9 @@ class ReleaseWorkflowContractTest(unittest.TestCase):
         invocations = re.findall(r"^(.*?)\./(\d\d[a-z]?_[A-Za-z0-9_]+\.sh)", entrypoint, re.MULTILINE)
         self.assertGreaterEqual(len(invocations), 18)
         for prefix, script in invocations:
-            self.assertRegex(prefix.strip(), r"^run_step \S+$", script)
+            name = re.escape(script.removesuffix(".sh"))
+            self.assertRegex(prefix.strip(),
+                             rf'^(run_step {name}|python3 "\$PERF_PY" step --name {name} --)$', script)
         self.assertIn("trap finish EXIT", entrypoint)
         self.assertIn('export PERF_DIR="${PERF_DIR:-$APP_DIR/output/performance}"', entrypoint)
         self.assertIn('export PROVENANCE_DIR="${PROVENANCE_DIR:-$APP_DIR/output/provenance}"', entrypoint)
