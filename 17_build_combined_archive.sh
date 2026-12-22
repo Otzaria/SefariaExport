@@ -290,8 +290,34 @@ else
   TAR_LABEL="plain tar"
 fi
 
+# With EXPORT_FINAL set the export is still running: only what sorts up to
+# json/ is final, and the rest is there once that file exists.  tar reads the
+# names below as it goes, so the texts, most of the work, are compressed in the
+# meantime.  The order is the one --sort=name gives the whole tree, so the bytes
+# are the same.
+TAR_INPUT=(.)
+FIRST_LABEL=""
+if [ -n "${EXPORT_FINAL:-}" ]; then
+  TAR_INPUT=(--no-recursion . --recursion -T -)
+  FIRST_LABEL=" json/ first."
+fi
+names_to_pack() {
+  [ -n "${EXPORT_FINAL:-}" ] || return 0
+  top_level | LC_ALL=C awk '$0 <= "./json"'
+  until [ -e "${EXPORT_FINAL}" ]; do sleep 1; done
+  top_level | LC_ALL=C awk '$0 > "./json"'
+}
+top_level() {
+  (cd exports && find . -mindepth 1 -maxdepth 1) | LC_ALL=C sort
+}
+packed_first() {
+  [ -z "${EXPORT_FINAL:-}" ] ||
+    find exports -mindepth 1 -printf '%P %s %C@\n' | LC_ALL=C awk '$0 < "json0"' | LC_ALL=C sort | sha256sum
+}
+
+PACKED_FIRST="$(packed_first)"
 EXPORT_BYTES=$(dir_size_bytes exports)
-echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) from exports/ at zstd ${ZSTD_FLAGS[*]}, ${WORKERS_LABEL} workers, ${TAR_LABEL}..."
+echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) from exports/ at zstd ${ZSTD_FLAGS[*]}, ${WORKERS_LABEL} workers, ${TAR_LABEL}...${FIRST_LABEL}"
 # bash's `time` keyword reports the pipeline's own wall and CPU (user+sys of
 # tar and every zstd thread) — logged so a runner A/B can compare CPU, not only
 # a wall time a noisy neighbour can skew.  Its report goes to the group's
@@ -300,11 +326,16 @@ echo "📦 Compressing ${FILE_COUNT} files ($(human_size "${EXPORT_BYTES}")) fro
 TIMEFORMAT='⏱️ tar | zstd: wall %0Rs, CPU user %0Us sys %0Ss'
 SECONDS=0
 {
-  time "${TAR_CMD[@]}" -cf - -C exports . 2>&3 |
+  time names_to_pack | "${TAR_CMD[@]}" -cf - -C exports "${TAR_INPUT[@]}" 2>&3 |
     zstd "${ZSTD_FLAGS[@]}" -T"${WORKERS}" --no-progress -o "${COMBINED}" 2>&3
 } 3>&2 2>&1
 ELAPSED=${SECONDS}
+if [ "${PACKED_FIRST}" != "$(packed_first)" ]; then
+  echo "❌ exports/json changed while it was being packed" >&2
+  exit 1
+fi
 
+EXPORT_BYTES=$(dir_size_bytes exports)
 ARCHIVE_BYTES=$(file_size_bytes "${COMBINED}")
 RATIO=$(awk -v a="${ARCHIVE_BYTES}" -v e="${EXPORT_BYTES}" 'BEGIN{printf "%.2f", (e > 0 ? a * 100 / e : 0)}')
 echo "✅ Archive created: ${COMBINED} — $(human_size "${ARCHIVE_BYTES}") (${RATIO}% of exports/) in ${ELAPSED}s"

@@ -36,6 +36,7 @@ SAMPLER_PID=$!
 finish() {
   local status=$?
   set +e
+  kill "${ARCHIVE_PID:-}" 2>/dev/null
   # Provenance is normally recorded right after the environment is complete;
   # a run that died earlier still gets whatever can be probed.
   if [ ! -s "$PROVENANCE_DIR/environment.json" ]; then
@@ -87,6 +88,17 @@ run_step 10a_record_environment python3 ./record_environment.py || \
   echo "⚠️  environment not recorded (non-fatal)"
 run_step 12_restore_db_from_dump ./12_restore_db_from_dump.sh
 run_step 13_check_export_module ./13_check_export_module.sh
+# json/ is final before the links export, which keeps one core busy for more
+# than four minutes: the archive is started then, on the cores left idle, and
+# gets the rest of the tree once 16a is done.
+export TEXTS_FINAL="$APP_DIR/texts.final" EXPORT_FINAL="$APP_DIR/export.final"
+rm -f "$TEXTS_FINAL" "$EXPORT_FINAL"
+(
+  until [ -e "$TEXTS_FINAL" ]; do sleep 1; done
+  renice -n 19 "$BASHPID" > /dev/null
+  run_step 17_build_combined_archive ./17_build_combined_archive.sh
+) &
+ARCHIVE_PID=$!
 run_step 14_run_exports ./14_run_exports.sh
 # The default index set leaves the collections the export never reads without
 # indexes (create_critical_indexes.py); prove the export still never queried
@@ -105,7 +117,8 @@ if [ "${SEFARIA_MONGO_PROFILE:-0}" = "1" ]; then
 fi
 run_step 16_drop_db ./16_drop_db.sh
 run_step 16a_fetch_textimages ./16a_fetch_textimages.sh
-run_step 17_build_combined_archive ./17_build_combined_archive.sh
+touch "$TEXTS_FINAL" "$EXPORT_FINAL"
+wait "$ARCHIVE_PID"
 run_step 18_split_archive ./18_split_archive.sh
 
 # Move archives to output directory (mapped as volume)

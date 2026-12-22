@@ -902,7 +902,7 @@ cp {assets}/* "$2"
     def test_images_are_fetched_after_the_manifest_and_before_the_archive(self):
         entrypoint = (ROOT / "entrypoint.sh").read_text(encoding="utf-8")
         self.assertLess(entrypoint.index("./15a_generate_manifest.sh"), entrypoint.index("./16a_fetch_textimages.sh"))
-        self.assertLess(entrypoint.index("./16a_fetch_textimages.sh"), entrypoint.index("./17_build_combined_archive.sh"))
+        self.assertLess(entrypoint.index("./16a_fetch_textimages.sh"), entrypoint.index('touch "$TEXTS_FINAL" "$EXPORT_FINAL"'))
 
     def test_a_failed_image_step_stops_the_release_before_anything_is_published(self):
         workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
