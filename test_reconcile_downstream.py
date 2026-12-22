@@ -104,6 +104,54 @@ class ReconcileDownstreamTest(unittest.TestCase):
             ["run", "rerun", "987", "-R", "Otzaria/otzaria-library"]
         )
 
+    def reconcile_cancelled(self, *jobs, attempt=1):
+        """The result for a cancelled root whose jobs API calls answer `jobs`, and the gh calls made."""
+        release, calls, answers = self.release(), [], list(jobs)
+
+        def gh(args):
+            calls.append(args)
+            if args[0] != "api":
+                return []
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        cancelled = self.root_run(conclusion="cancelled", attempt=attempt)
+        with mock.patch.object(reconciler, "gh_lines", side_effect=gh), \
+                mock.patch.object(reconciler, "verify_local_release", return_value=self.intent()), \
+                mock.patch("builtins.print") as printed:
+            result = reconciler.reconcile_one(
+                "Otzaria/SefariaExport", release, {release.root_title: [cancelled]}
+            )
+        return result, calls, " ".join(str(call.args[0]) for call in printed.call_args_list)
+
+    def test_a_cancelled_root_is_not_rerun(self):
+        # Run 50632836832 was cancelled and came back within the half hour, up to a push to main.
+        for jobs in (
+            (["55"], ["The operation was canceled."]),
+            ([],),
+            (reconciler.ReconcileError("HTTP 502"),),
+            (["55"], reconciler.ReconcileError("HTTP 502")),
+        ):
+            for attempt in (1, reconciler.MAX_RERUN_ATTEMPTS):
+                with self.subTest(jobs=jobs, attempt=attempt):
+                    result, calls, printed = self.reconcile_cancelled(*jobs, attempt=attempt)
+                    self.assertEqual("cancelled:by operator", result)
+                    self.assertFalse([call for call in calls if call[0] == "run"])
+                    self.assertIn("::warning::", printed)
+                    self.assertIn("gh run rerun 987 -R Otzaria/otzaria-library", printed)
+
+    def test_a_root_whose_runner_was_shut_down_is_still_rerun(self):
+        for note in (
+            "The runner has received a shutdown signal. This can happen when the runner service is stopped",
+            "The self-hosted runner lost communication with the server.",
+        ):
+            with self.subTest(note=note):
+                result, calls, _ = self.reconcile_cancelled(["55", "56"], ["canceled"], [note])
+                self.assertEqual("rerun:2", result)
+                self.assertEqual(["run", "rerun", "987", "-R", "Otzaria/otzaria-library"], calls[-1])
+
     @mock.patch.object(reconciler, "verify_local_release")
     def test_exhausted_or_duplicate_roots_fail_closed(self, verify):
         release = self.release()
