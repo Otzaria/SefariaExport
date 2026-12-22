@@ -153,6 +153,17 @@ jobs:
         shell: bash
         run: bash ./publish_release.sh resolve-previous
 
+      # No image changed in the 30 days before 2026-12-20, when 537 of the 952 were
+      # refused with HTTP 429, and more than 20 such failures now stop the export.
+      - name: Restore the previous export's images (background)
+        if: steps.previous.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ steps.previous.outputs.tag }}
+        run: |
+          mkdir -p textimages-cache
+          nohup bash ./restore_textimages.sh "$PREVIOUS_TAG" > textimages-restore.log 2>&1 &
+
       # Third-party actions are pinned to a full commit SHA, never to a
       # floating tag: this job holds `contents: write` and a token that
       # publishes immutable releases, and a moved `v4`/`v7` would run new code
@@ -266,6 +277,10 @@ jobs:
           path: exports/metadata/export_report.json
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Show how the image restore went
+        if: always()
+        run: cat textimages-restore.log || true
 
       - name: Replay every mongod warning and error
         if: always()
