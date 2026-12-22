@@ -32,6 +32,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -247,6 +248,58 @@ class DeterministicArchiveTest(unittest.TestCase):
                                       capture_output=True, check=True).stdout
             self.assertEqual(hashlib.sha256(expected).hexdigest(), _sha(Path(workspace) / ARCHIVE))
             self.assertRegex(result.stdout, r"⏱️ tar \| zstd: wall \d+s, CPU user \d+s sys \d+s")
+
+
+@unittest.skipUnless(HAVE_BASH and HAVE_ZSTD and GNU_TAR,
+                     "needs bash, zstd and a GNU tar that supports --sort=name")
+class PackingBesideTheExportTest(unittest.TestCase):
+    """With EXPORT_FINAL set the archive is started while the export still
+    writes what sorts after json/."""
+
+    LATE = ("links", "metadata", "schemas", "textimages")
+
+    def _start(self, workspace):
+        exports = _make_tree(workspace)
+        waiting = Path(workspace) / "waiting"
+        waiting.mkdir()
+        for name in self.LATE:
+            (exports / name).rename(waiting / name)
+        final = Path(workspace) / "export.final"
+        process = subprocess.Popen(
+            ["bash", str(SCRIPT_17)], cwd=str(workspace), text=True,
+            env=_env(workspace, EXPORT_FINAL=str(final)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.assertTrue(any("json/ first" in line for line in iter(process.stdout.readline, "")))
+        return exports, waiting, final, process
+
+    def test_the_archive_is_the_one_a_finished_tree_gives(self):
+        with tempfile.TemporaryDirectory() as whole, tempfile.TemporaryDirectory() as workspace:
+            _make_tree(whole)
+            self.assertEqual(0, _build(whole, _env(whole)).returncode)
+            exports, waiting, final, process = self._start(workspace)
+            time.sleep(1)
+            for name in self.LATE:
+                (waiting / name).rename(exports / name)
+            final.touch()
+            out, err = process.communicate(timeout=60)
+            self.assertEqual(0, process.returncode, err)
+            self.assertIn("✅ Archive created", out)
+            self.assertEqual(_sha(Path(whole) / ARCHIVE), _sha(Path(workspace) / ARCHIVE))
+
+    def test_a_text_that_changed_after_it_was_packed_stops_the_step(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            exports, _waiting, final, process = self._start(workspace)
+            time.sleep(1)
+            (exports / "json/alpha/x.json").write_bytes(b"written again")
+            final.touch()
+            out, err = process.communicate(timeout=60)
+            self.assertNotEqual(0, process.returncode)
+            self.assertIn("changed while", err)
+            self.assertNotIn("✅ Archive created", out)
 
 
 class FallbackTest(unittest.TestCase):

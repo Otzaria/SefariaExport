@@ -218,7 +218,7 @@ class EntrypointAccountingTest(unittest.TestCase):
              "15a_generate_manifest", "16_drop_db", "16a_fetch_textimages", "17_build_combined_archive",
              "18_split_archive")
 
-    def run_pipeline(self, failing=None, extra_env=None):
+    def run_pipeline(self, failing=None, extra_env=None, scripts=None):
         tmp = Path(tempfile.mkdtemp(prefix="entrypoint-test-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         for name in ("entrypoint.sh", "perf_report.py", "record_environment.py"):
@@ -227,7 +227,8 @@ class EntrypointAccountingTest(unittest.TestCase):
         for name in self.STEPS:
             code = failing.get(name, 0)
             script = tmp / f"{name}.sh"
-            script.write_text(f"#!/bin/sh\necho {name} >> ran.txt\nexit {code}\n")
+            body = (scripts or {}).get(name, ":")
+            script.write_text(f"#!/bin/sh\n{body}\necho {name} >> ran.txt\nexit {code}\n")
             script.chmod(0o755)
         # The one Python step the entrypoint calls by name (after 14).
         guard_code = failing.get("14a_verify_unread_collections", 0)
@@ -266,6 +267,22 @@ class EntrypointAccountingTest(unittest.TestCase):
         self.assertNotIn("hunter2", json.dumps(environment))
         exports = tmp / "exports"
         self.assertEqual([], [p for p in exports.rglob("*")] if exports.exists() else [])
+
+    def test_the_archive_is_started_while_the_links_are_exported(self):
+        """14 says when json/ is final; 17 is told when the rest is."""
+        until = 'for i in $(seq 100); do [ -e "%s" ] && break; sleep 0.1; done; [ -e "%s" ] || exit 8'
+        tmp, result, ran = self.run_pipeline(scripts={
+            "14_run_exports": 'touch "$TEXTS_FINAL"\n' + until.replace("%s", "packing"),
+            "17_build_combined_archive": '[ ! -e "$EXPORT_FINAL" ] || exit 9\ntouch packing\n'
+                                         + until.replace("%s", "$EXPORT_FINAL"),
+        })
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["16a_fetch_textimages", "17_build_combined_archive", "18_split_archive"], ran[-3:])
+
+    def test_a_failed_archive_stops_before_the_split(self):
+        tmp, result, ran = self.run_pipeline(failing={"17_build_combined_archive": 5})
+        self.assertEqual(5, result.returncode)
+        self.assertEqual("17_build_combined_archive", ran[-1])
 
     def test_a_failed_step_still_leaves_a_report_naming_it(self):
         tmp, result, ran = self.run_pipeline(failing={"14_run_exports": 7})

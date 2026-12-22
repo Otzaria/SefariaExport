@@ -1062,6 +1062,30 @@ class ExitGateEndToEndTest(SefariaStubMixin, unittest.TestCase):
         self.assertIn("All exports completed successfully", out)
         self.assertNotIn("export incomplete", out)
 
+    def test_the_texts_are_final_before_the_links_export_starts(self):
+        """The archive is started then, on the cores the links export leaves idle."""
+        seen = []
+
+        def links():
+            json_dir = Path(self.workspace) / "exports" / "json"
+            seen.append(((Path(self.workspace) / "texts.final").exists(),
+                         sorted(str(p.relative_to(json_dir)) for p in json_dir.rglob("*.json"))))
+            return {"links": 0}
+
+        code, _, _ = self._drive_main(["Genesis"], links=links,
+                                      env={"TEXTS_FINAL": "__WS__/texts.final"})
+        self.assertEqual(0, code)
+        self.assertEqual([(True, [os.path.join("Genesis", "merged.json")])], seen)
+
+    def test_a_lost_title_never_starts_the_archive(self):
+        for extra in ({}, {run_exports.CONTINUE_AFTER_LOSS_ENV: "1"}):
+            with self.subTest(extra=extra):
+                code, _, _ = self._drive_main(
+                    ["Genesis", "BrokenBook"], broken=["BrokenBook"],
+                    env={"TEXTS_FINAL": "__WS__/texts.final", **extra})
+                self.assertEqual(1, code)
+                self.assertFalse((Path(self.workspace) / "texts.final").exists())
+
     # ---- E21: stop before the heavy stages once a title is known lost ----
 
     def _report(self, export_base):
