@@ -5,6 +5,8 @@
 # checks every file against the bucket's own MD5, so a missing or partial copy only means a
 # download.
 set -euo pipefail
+export LC_ALL=C
+mkdir -p textimages-cache
 archive=$(mktemp -d)
 trap 'rm -rf "$archive"' EXIT
 gh release download "$1" --repo "$GITHUB_REPOSITORY" --pattern 'sefaria-exports-*.tar.zst*' --dir "$archive"

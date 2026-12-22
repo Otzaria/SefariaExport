@@ -329,19 +329,39 @@ def store(url: str, data: bytes, out_dir: Path) -> str | None:
 def bucket_md5() -> dict[str, str]:
     """The MD5 of every object in Sefaria's bucket, by object name."""
     digests, query = {}, {"fields": "items(name,md5Hash),nextPageToken", "maxResults": "1000"}
+    deadline, seen_tokens = time.monotonic() + 60, set()
     while True:
-        with urllib.request.urlopen(f"{LISTING_URL}?{urllib.parse.urlencode(query)}", timeout=30) as response:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("textimages bucket listing exceeded 60 seconds")
+        with urllib.request.urlopen(f"{LISTING_URL}?{urllib.parse.urlencode(query)}", timeout=min(30, remaining)) as response:
             page = json.load(response)
-        digests.update((item["name"], base64.b64decode(item["md5Hash"]).hex())
-                       for item in page.get("items", ()) if "md5Hash" in item)
-        if "nextPageToken" not in page:
+        if not isinstance(page, dict) or not isinstance(page.get("items", []), list):
+            raise ValueError("invalid textimages bucket listing")
+        for item in page.get("items", []):
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ValueError("invalid textimages bucket object")
+            # Composite objects have no MD5 and must be downloaded normally.
+            if "md5Hash" not in item:
+                continue
+            if not isinstance(item["md5Hash"], str):
+                raise ValueError("invalid textimages bucket MD5")
+            digest = base64.b64decode(item["md5Hash"], validate=True)
+            if len(digest) != 16:
+                raise ValueError("invalid textimages bucket MD5 length")
+            digests[item["name"]] = digest.hex()
+        token = page.get("nextPageToken")
+        if token is None:
             return digests
-        query["pageToken"] = page["nextPageToken"]
+        if not isinstance(token, str) or not token or token in seen_tokens:
+            raise ValueError("invalid or repeated textimages bucket page token")
+        seen_tokens.add(token)
+        query["pageToken"] = token
 
 
 def reuse_kept(urls: list[str], kept_dir: Path, out_dir: Path, listing, pool) -> set[str]:
     """Bundle the kept images that are still byte for byte what the bucket holds."""
-    if not kept_dir.is_dir():
+    if not urls or not kept_dir.is_dir() or not any((kept_dir / cache_name(url)).is_file() for url in urls):
         return set()
     try:
         digests = listing()
@@ -354,8 +374,16 @@ def reuse_kept(urls: list[str], kept_dir: Path, out_dir: Path, listing, pool) ->
             data = (kept_dir / cache_name(url)).read_bytes()
         except OSError:
             return False
-        path = url.split(URL_MARKER.decode(), 1)[1]
-        expected = digests.get(path) or digests.get(urllib.parse.unquote(path))
+        request = urllib.parse.urlsplit(encode_for_request(url))
+        # Query parameters can select a specific generation or representation.
+        # Resolve percent escapes exactly once, just as an HTTP request does;
+        # a literal "%20" object is different from an object containing a space.
+        if request.query:
+            return False
+        path = request.path.removeprefix("/")
+        if request.netloc == "storage.googleapis.com":
+            path = path.removeprefix("textimages.sefaria.org/")
+        expected = digests.get(urllib.parse.unquote(path))
         return hashlib.md5(data).hexdigest() == expected and store(url, data, out_dir) is None
 
     return {url for url, reused in zip(urls, pool.map(reuse, urls)) if reused}

@@ -757,6 +757,58 @@ class KeptImagesTest(unittest.TestCase):
             self.assertEqual((bundle / name).read_bytes(), data)
             self.assertEqual((bundle / (name + ".url")).read_text(encoding="utf-8"), url)
 
+    def test_percent_escaped_names_never_reuse_a_different_literal_object(self):
+        url = "https://textimages.sefaria.org/a%20b.png"
+        kept = raster_bytes("PNG", "red")
+        self.keep(url, kept)
+        report, downloaded, _ = self.export(lambda: {
+            "a%20b.png": hashlib.md5(kept).hexdigest(),
+            "a b.png": hashlib.md5(PNG).hexdigest(),
+        }, url)
+        self.assertEqual(downloaded, [url])
+        self.assertNotIn("reused", report)
+
+    def test_a_generation_query_is_downloaded_even_if_the_current_object_matches(self):
+        url = "https://textimages.sefaria.org/a.png?generation=123"
+        self.keep(url, PNG)
+        report, downloaded, _ = self.export(lambda: {
+            "a.png": hashlib.md5(PNG).hexdigest(),
+            "a.png?generation=123": hashlib.md5(PNG).hexdigest(),
+        }, url)
+        self.assertEqual(downloaded, [url])
+        self.assertNotIn("reused", report)
+
+    def test_an_empty_cache_does_not_need_a_bucket_listing(self):
+        report, downloaded, _ = self.export(lambda: self.fail("listed empty cache"),
+                                             "https://textimages.sefaria.org/a.png")
+        self.assertEqual(report["stored"], 1)
+        self.assertEqual(len(downloaded), 1)
+
+    def test_malformed_bucket_responses_fall_back_to_downloads(self):
+        url = "https://textimages.sefaria.org/a.png"
+        self.keep(url, PNG)
+        for page in ([], {"items": None}, {"items": [{}]},
+                     {"items": [{"name": "a.png", "md5Hash": 12}]},
+                     {"items": [{"name": "a.png", "md5Hash": "YQ=="}]},
+                     {"items": [{"name": "a.png", "md5Hash": "?"}]}):
+            with self.subTest(page=page), patch.object(fetch_textimages.urllib.request, "urlopen",
+                                                       return_value=io.BytesIO(json.dumps(page).encode())):
+                report, downloaded, out = self.export(fetch_textimages.bucket_md5, url)
+                self.assertEqual(downloaded, [url])
+                self.assertEqual(report["stored"], 1)
+                self.assertIn("::warning::", out)
+
+    def test_repeated_page_tokens_stop_listing_and_fall_back_to_downloads(self):
+        url = "https://textimages.sefaria.org/a.png"
+        self.keep(url, PNG)
+        def response(*args, **kwargs):
+            return io.BytesIO(b'{"nextPageToken":"same"}')
+        with patch.object(fetch_textimages.urllib.request, "urlopen", side_effect=response) as request:
+            report, downloaded, out = self.export(fetch_textimages.bucket_md5, url)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(downloaded, [url])
+        self.assertIn("::warning::", out)
+
     def test_a_kept_image_is_validated_like_a_downloaded_one(self):
         url, broken = "https://textimages.sefaria.org/a.png", PNG[:-1]
         self.keep(url, broken)
