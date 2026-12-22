@@ -43,6 +43,7 @@ TERMINAL_CONCLUSIONS = {
     "timed_out",
 }
 MAX_RERUN_ATTEMPTS = 3
+RUNNER_LOST_RE = re.compile(r"received a shutdown signal|lost communication with the server", re.IGNORECASE)
 GITHUB_TIMESTAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 ACKNOWLEDGEMENT_FILE = Path(__file__).resolve().parent / "acknowledged_dead_letters.json"
 ACKNOWLEDGEMENT_SCHEMA_VERSION = 1
@@ -389,6 +390,32 @@ def dispatch(intent: dict) -> None:
     ])
 
 
+def lost_its_runner(run: dict) -> bool:
+    """Whether GitHub annotated a cancelled job of this attempt with its runner going away.
+
+    The same rule as otzaria-library's reconcile_sagas.sh: GitHub does not say who
+    cancelled a run, so without that evidence, or when it cannot be read, the
+    cancellation counts as an operator's decision.
+    """
+    try:
+        jobs = gh_lines([
+            "api", "--paginate",
+            f"repos/{TARGET_REPO}/actions/runs/{run['id']}/attempts/{run['attempt']}/jobs?per_page=100",
+            "--jq", '.jobs[] | select(.conclusion=="cancelled") | .id',
+        ])
+        return any(
+            RUNNER_LOST_RE.search(note)
+            for job in jobs
+            for note in gh_lines([
+                "api", "--paginate", f"repos/{TARGET_REPO}/check-runs/{job}/annotations?per_page=100",
+                "--jq", ".[].message",
+            ])
+        )
+    except ReconcileError as exc:
+        print(f"::warning::cannot read why root {run['id']} was cancelled: {exc}")
+        return False
+
+
 def reconcile_one(source_repo: str, release: ReleaseIntent, runs: dict[str, list[dict]]) -> str:
     exact = runs.get(release.root_title, [])
     if len(exact) > 1:
@@ -420,6 +447,12 @@ def reconcile_one(source_repo: str, release: ReleaseIntent, runs: dict[str, list
         raise ReconcileError(f"root {run['id']} has unknown state {status}:{conclusion}")
     if conclusion == "success":
         return "complete"
+    if conclusion == "cancelled" and not lost_its_runner(run):
+        print(
+            f"::warning::{release.tag}: root {run['id']} was cancelled, which is read as an operator's "
+            f"decision, so it is not rerun. To resume: gh run rerun {run['id']} -R {TARGET_REPO}"
+        )
+        return "cancelled:by operator"
     if run["attempt"] >= MAX_RERUN_ATTEMPTS:
         raise ExhaustedIntent(
             f"root {run['id']} exhausted {MAX_RERUN_ATTEMPTS} attempts ({conclusion})",
