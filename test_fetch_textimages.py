@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -517,6 +518,71 @@ class RateLimitTest(unittest.TestCase):
 
 
 class RetryPolicyTest(unittest.TestCase):
+    def test_expired_budget_blocks_unthrottled_requests(self):
+        clock = VirtualClock()
+        throttle = fetch_textimages.Throttle(1, clock=clock.monotonic, sleep=clock.sleep)
+        clock.now = 2
+        calls = []
+        with self.assertRaisesRegex(TimeoutError, fetch_textimages.OUT_OF_TIME):
+            fetch_textimages.download("unused", fetch=lambda url: calls.append(url) or PNG,
+                                      throttle=throttle, deadline=1)
+        self.assertEqual(calls, [])
+
+    def test_waiting_for_a_slot_stops_at_the_deadline(self):
+        throttle = fetch_textimages.Throttle(1)
+        self.assertTrue(throttle.acquire(math.inf))
+        results = []
+        worker = threading.Thread(target=lambda: results.append(throttle.acquire(time.monotonic() + 0.05)))
+        worker.start()
+        try:
+            worker.join(1)
+            self.assertEqual(results, [False], "slot waiter ignored its deadline")
+        finally:
+            throttle.release()
+            worker.join(1)
+
+    def test_last_429_still_holds_back_the_next_image(self):
+        clock = VirtualClock()
+        throttle = fetch_textimages.Throttle(4, clock=clock.monotonic, sleep=clock.sleep)
+        failures = iter([OSError("offline"), OSError("offline"),
+                         fetch_textimages.TransientHTTPError(429, 30)])
+
+        def fail(_url):
+            raise next(failures)
+
+        with self.assertRaises(fetch_textimages.TransientHTTPError):
+            fetch_textimages.download("first", fetch=fail, throttle=throttle)
+        refused_at = clock.now
+        starts = []
+        self.assertEqual(fetch_textimages.download(
+            "next", fetch=lambda _: starts.append(clock.now) or PNG, throttle=throttle), PNG)
+        self.assertGreaterEqual(starts[0] - refused_at, 30)
+        self.assertEqual(throttle.limit, 2)
+
+    def test_a_retry_sweep_does_not_reduce_concurrency(self):
+        clock = VirtualClock()
+        attempts = []
+        original = fetch_textimages.Throttle
+        throttles = []
+
+        def make_throttle(*args, **kwargs):
+            throttle = original(*args, **kwargs)
+            throttles.append(throttle)
+            return throttle
+
+        def fetch(_url):
+            attempts.append(throttles[0].limit)
+            if len(attempts) <= 3:
+                raise OSError("offline")
+            return PNG
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fetch_textimages, "Throttle", make_throttle):
+            root = Path(tmp)
+            book_fixture(root, *image_urls("figure", 1))
+            report = fetch_textimages.run(root, fetch=fetch, sleep=clock.sleep, clock=clock.monotonic)
+        self.assertEqual(report["stored"], 1)
+        self.assertEqual(attempts, [fetch_textimages.PARALLELISM] * 4)
+
     def test_retry_after_is_delay_seconds_or_an_http_date(self):
         parse = fetch_textimages.retry_after_seconds
         now = lambda: 1_000_000_000.0  # 2001-09-09T01:46:40Z
