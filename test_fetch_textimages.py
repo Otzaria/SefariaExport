@@ -179,6 +179,16 @@ class ImageValidationTest(unittest.TestCase):
 
 
 class HttpDownloadTest(unittest.TestCase):
+    def download(self, url, waits):
+        clock = VirtualClock()
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock.sleep(seconds)
+
+        throttle = fetch_textimages.Throttle(1, clock=clock.monotonic, sleep=sleep)
+        return fetch_textimages.download(url, throttle=throttle)
+
     def start_server(self, responses):
         calls = []
 
@@ -216,7 +226,7 @@ class HttpDownloadTest(unittest.TestCase):
         headers = {"Content-Type": "image/png", "Content-Length": len(PNG)}
         url, calls = self.start_server([(200, headers, PNG[:17]), (200, headers, PNG)])
         backoffs = []
-        self.assertEqual(fetch_textimages.download(url, sleep=backoffs.append), PNG)
+        self.assertEqual(self.download(url, backoffs), PNG)
         self.assertEqual(len(calls), 2)
         self.assertBackoffs(backoffs, [2])
 
@@ -224,18 +234,18 @@ class HttpDownloadTest(unittest.TestCase):
         headers = {"Content-Length": len(PNG)}
         url, calls = self.start_server([(503, {}, b""), (429, {}, b""), (200, headers, PNG)])
         backoffs = []
-        self.assertEqual(fetch_textimages.download(url, sleep=backoffs.append), PNG)
+        self.assertEqual(self.download(url, backoffs), PNG)
         self.assertEqual(len(calls), 3)
         self.assertBackoffs(backoffs, [2, 6])
         url, calls = self.start_server([(404, {}, b"")])
         with self.assertRaisesRegex(fetch_textimages.FinalError, "http 404"):
-            fetch_textimages.download(url, sleep=backoffs.append)
+            self.download(url, backoffs)
         self.assertEqual(len(calls), 1)
 
     def test_429_waits_at_least_the_retry_after_seconds(self):
         url, calls = self.start_server([(429, {"Retry-After": "40"}, b""), (200, {"Content-Length": len(PNG)}, PNG)])
         waits = []
-        self.assertEqual(fetch_textimages.download(url, sleep=waits.append), PNG)
+        self.assertEqual(self.download(url, waits), PNG)
         self.assertEqual(len(calls), 2)
         # The wait is measured from the moment the 429 was read.
         self.assertGreaterEqual(sum(waits), 39.9)
@@ -246,7 +256,7 @@ class HttpDownloadTest(unittest.TestCase):
         retry_at = email.utils.formatdate(time.time() + 61, usegmt=True)
         url, calls = self.start_server([(429, {"Retry-After": retry_at}, b""), (200, {"Content-Length": len(PNG)}, PNG)])
         waits = []
-        self.assertEqual(fetch_textimages.download(url, sleep=waits.append), PNG)
+        self.assertEqual(self.download(url, waits), PNG)
         self.assertEqual(len(calls), 2)
         self.assertGreaterEqual(sum(waits), 59.5)
         self.assertLess(sum(waits), 90)
@@ -329,7 +339,8 @@ class RateLimitTest(unittest.TestCase):
         clock = VirtualClock()
         out = io.StringIO()
         with patch.dict(os.environ, {"SEFARIA_EXPORT_PATH": str(self.exports)}), \
-                patch.object(fetch_textimages, "run", lambda exports: real_run(exports, fetch=fetch, sleep=clock.sleep)), \
+                patch.object(fetch_textimages, "run", lambda exports: real_run(
+                    exports, fetch=fetch, sleep=clock.sleep, clock=clock.monotonic)), \
                 redirect_stdout(out):
             code = fetch_textimages.main()
         report = json.loads((self.exports / "metadata" / "textimages_report.json").read_text(encoding="utf-8"))
@@ -351,7 +362,8 @@ class RateLimitTest(unittest.TestCase):
         book_fixture(self.exports, *image_urls("figure", 10))
         # One worker, so the virtual clock is that worker's own time.
         with patch.object(fetch_textimages, "PARALLELISM", 1):
-            report = self.finish_within(30, lambda: fetch_textimages.run(self.exports, fetch=fetch, sleep=clock.sleep))
+            report = self.finish_within(30, lambda: fetch_textimages.run(
+                self.exports, fetch=fetch, sleep=clock.sleep, clock=clock.monotonic))
         self.assertEqual(report["failures"], [])
         self.assertEqual(report["stored"], 10)
         self.assertEqual(len(refused), 1, "requests went out before Retry-After had passed")
@@ -386,7 +398,7 @@ class RateLimitTest(unittest.TestCase):
             me = threading.get_ident()
             with lock:
                 after_429 = any(kind == "429" for kind, _, _ in events)
-                events.append(("start", me, 0))
+                events.append(("start", me, time.monotonic()))
                 if after_429:
                     in_flight_after_429[0] += 1
                     in_flight_after_429[1] = max(in_flight_after_429)
@@ -394,7 +406,7 @@ class RateLimitTest(unittest.TestCase):
                 return http_fetch(url)
             except OSError:
                 with lock:
-                    events.append(("429", me, 0))
+                    events.append(("429", me, time.monotonic()))
                 raise
             finally:
                 if after_429:
@@ -405,16 +417,21 @@ class RateLimitTest(unittest.TestCase):
             with lock:
                 events.append(("sleep", threading.get_ident(), seconds))
             released.set()
+            time.sleep(seconds)
 
-        with patch.object(fetch_textimages, "PARALLELISM", workers):
+        with patch.object(fetch_textimages, "PARALLELISM", workers), \
+                patch.object(fetch_textimages, "BACKOFF_SECONDS", (0.02, 0.06)), \
+                patch.object(fetch_textimages, "RETRY_AFTER_CAP_SECONDS", 0.1), \
+                patch.object(fetch_textimages, "JITTER", 0):
             report = self.finish_within(30, lambda: fetch_textimages.run(self.exports, fetch=fetch, sleep=sleep))
         self.assertEqual(report["failures"], [])
         self.assertEqual(report["stored"], 13)
         first_429 = next(i for i, (kind, _, _) in enumerate(events) if kind == "429")
-        for i, (kind, thread, _) in enumerate(events):
+        refused_at = events[first_429][2]
+        for i, (kind, _thread, started_at) in enumerate(events):
             if kind == "start" and i > first_429:
-                waited = [s for k, t, s in events[first_429:i] if k == "sleep" and t == thread]
-                self.assertTrue(waited and max(waited) >= 29.9, f"request {i} went out without waiting for Retry-After")
+                self.assertGreaterEqual(started_at - refused_at, 0.09,
+                                        f"request {i} went out without waiting for Retry-After")
         self.assertLessEqual(in_flight_after_429[1], workers // 2)
 
     def test_no_request_starts_after_the_time_budget(self):
@@ -453,7 +470,8 @@ class RateLimitTest(unittest.TestCase):
                 raise OSError("http 503")
             return PNG
 
-        report = fetch_textimages.run(self.exports, fetch=fetch, sleep=VirtualClock().sleep)
+        clock = VirtualClock()
+        report = fetch_textimages.run(self.exports, fetch=fetch, sleep=clock.sleep, clock=clock.monotonic)
         self.assertEqual(report, {"attempted": 2, "stored": 2, "failures": []})
         self.assertEqual(attempts[flaky], 4)
 
@@ -582,6 +600,47 @@ class RetryPolicyTest(unittest.TestCase):
             report = fetch_textimages.run(root, fetch=fetch, sleep=clock.sleep, clock=clock.monotonic)
         self.assertEqual(report["stored"], 1)
         self.assertEqual(attempts, [fetch_textimages.PARALLELISM] * 4)
+
+    def test_retry_after_cap_does_not_grow_with_jitter(self):
+        with patch.object(fetch_textimages.random, "uniform", return_value=1.25):
+            delay = fetch_textimages.retry_delay(6, fetch_textimages.TransientHTTPError(429, 86_400))
+        self.assertEqual(delay, fetch_textimages.RETRY_AFTER_CAP_SECONDS)
+
+    def test_a_429_pause_is_registered_before_another_worker_gets_the_slot(self):
+        clock = VirtualClock()
+        throttle = fetch_textimages.Throttle(1, clock=clock.monotonic, sleep=clock.sleep)
+        released = threading.Event()
+        next_started = threading.Event()
+        starts = []
+        real_release = throttle.release
+
+        def release():
+            real_release()
+            if threading.current_thread() is not worker:
+                released.set()
+                self.assertTrue(next_started.wait(1))
+
+        def competitor():
+            released.wait(1)
+            fetch_textimages.download("next", throttle=throttle,
+                                      fetch=lambda _: starts.append(clock.now) or next_started.set() or PNG)
+
+        worker = threading.Thread(target=competitor)
+        worker.start()
+
+        def refuse(_url):
+            raise fetch_textimages.TransientHTTPError(429, 30)
+
+        with patch.object(throttle, "release", side_effect=release), \
+                patch.object(fetch_textimages, "BACKOFF_SECONDS", ()):
+            try:
+                with self.assertRaises(fetch_textimages.TransientHTTPError):
+                    fetch_textimages.download("refused", throttle=throttle, fetch=refuse)
+            finally:
+                released.set()
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertGreaterEqual(starts[0], 30)
 
     def test_retry_after_is_delay_seconds_or_an_http_date(self):
         parse = fetch_textimages.retry_after_seconds

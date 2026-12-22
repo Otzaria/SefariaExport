@@ -93,8 +93,8 @@ class TransientReason(str):
 
 class Throttle:
     """Shared by all workers. A pause holds back every new request, not only
-    the refused one, and each new pause halves how many requests may be in
-    flight (never below one, never back up within a run)."""
+    the refused one. Each new throttle incident halves how many requests may
+    be in flight; a scheduled retry sweep only pauses them."""
 
     def __init__(self, limit: int, clock=time.monotonic, sleep=time.sleep):
         self.limit = limit
@@ -104,13 +104,13 @@ class Throttle:
         self._resume_at = -math.inf
         self._cond = threading.Condition()
 
-    def pause(self, seconds: float) -> None:
+    def pause(self, seconds: float, *, reduce_limit: bool = True) -> None:
         with self._cond:
             now = self.clock()
             # Requests already in flight come back refused too; they extend
             # the pause but do not count as another incident.
             new_incident = now >= self._resume_at
-            if new_incident:
+            if new_incident and reduce_limit:
                 self.limit = max(1, self.limit // 2)
             self._resume_at = max(self._resume_at, now + seconds)
             limit = self.limit
@@ -119,21 +119,20 @@ class Throttle:
             print(f"textimages: pausing new requests for {seconds:.0f} s, then at most {limit} at a time", flush=True)
 
     def acquire(self, deadline: float) -> bool:
-        """Waits out any pause, then for a free slot. False if the pause ends after the deadline."""
-        served = -math.inf  # the end of the last pause this worker sat out
+        """Wait for the shared pause and a slot, without starting at or after the deadline."""
         while True:
             with self._cond:
+                now = self.clock()
                 resume_at = self._resume_at
-                if resume_at <= served or resume_at <= self.clock():
+                if now >= deadline or resume_at >= deadline:
+                    return False
+                if resume_at <= now:
                     if self._active < self.limit:
                         self._active += 1
                         return True
-                    self._cond.wait()
+                    self._cond.wait(timeout=deadline - now if math.isfinite(deadline) else None)
                     continue
-            if resume_at > deadline:
-                return False
             self.sleep(max(0.0, resume_at - self.clock()))
-            served = resume_at
 
     def release(self) -> None:
         with self._cond:
@@ -253,11 +252,12 @@ def retry_after_seconds(value: str | None, now=time.time) -> float | None:
 
 
 def retry_delay(step: float, error: OSError) -> float:
-    """The backoff step, or the server's Retry-After (capped) if longer, plus jitter."""
+    """Jitter the backoff, then honour Retry-After up to its cap."""
+    delay = step * random.uniform(1, 1 + JITTER)
     retry_after = getattr(error, "retry_after", None)
     if retry_after is not None:
-        step = max(step, min(retry_after, RETRY_AFTER_CAP_SECONDS))
-    return step * random.uniform(1, 1 + JITTER)
+        delay = max(delay, min(retry_after, RETRY_AFTER_CAP_SECONDS))
+    return delay
 
 
 def asks_to_slow_down(error: OSError) -> bool:
@@ -275,16 +275,19 @@ def download(url: str, fetch=http_get, sleep=time.sleep, throttle=None, deadline
             return fetch(url)
         except OSError as error:
             failure = error
+            if asks_to_slow_down(error):
+                # Register even the last response before releasing the slot:
+                # otherwise a waiting worker can send through a known 429.
+                step = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)] if BACKOFF_SECONDS else 0
+                throttle.pause(retry_delay(step, error))
         finally:
             throttle.release()
         if attempt == len(BACKOFF_SECONDS):
             break
-        delay = retry_delay(BACKOFF_SECONDS[attempt], failure)
-        if asks_to_slow_down(failure):
-            throttle.pause(delay)  # every worker waits, not only this one
-        elif throttle.clock() + delay > deadline:
-            break
-        else:
+        if not asks_to_slow_down(failure):
+            delay = retry_delay(BACKOFF_SECONDS[attempt], failure)
+            if throttle.clock() + delay >= deadline:
+                break
             throttle.sleep(delay)
     raise failure or TimeoutError(OUT_OF_TIME)
 
@@ -354,7 +357,7 @@ def run(exports_dir: Path, fetch=http_get, sleep=time.sleep, clock=time.monotoni
                 if clock() + pause > deadline:
                     break
                 print(f"textimages: another pass over {len(pending)} temporary failure(s)", flush=True)
-                throttle.pause(pause)
+                throttle.pause(pause, reduce_limit=False)
             results = pool.map(lambda url: fetch_one(url, out_dir, fetch, sleep, throttle, deadline), pending)
             for url, reason in zip(pending, results):
                 # An image the budget kept from another attempt keeps the reason it last failed with.
