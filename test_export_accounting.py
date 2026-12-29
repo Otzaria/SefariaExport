@@ -628,6 +628,31 @@ class VersionsAccountingTest(SefariaStubMixin, unittest.TestCase):
         self.assertEqual(stats["expected_docs"], stats["docs"])
         self.assertNotIn("but expected", out)
 
+    def test_repeated_records_of_one_edition_export_the_fullest_once(self):
+        def doc(number, version, chapter):
+            return {"_id": number, "title": "Ecclesiastes", "language": "he",
+                    "versionTitle": version, "chapter": chapter}
+
+        docs = [doc(5, "A", [["x"], []]), doc(4, "A", [["x y"], ["z"]]), doc(3, "A", [["xy"], ["z"]]),
+                doc(2, "A", []), doc(1, "B", [["b"]])]
+        for order in (docs, docs[::-1]):
+            ex, kept = FakeExport(), []
+            prepare = ex.prepare_text_for_export
+            ex.prepare_text_for_export = lambda text: kept.append(text["_id"]) or prepare(text)
+            self.install(docs=order)
+            stats, out = self.run_captured(run_versions_export_he_only, ex)
+            self.assertEqual([1, 3], sorted(kept))
+            self.assertEqual(3, stats["counts"]["duplicate"])
+            self.assertEqual(["Ecclesiastes / A"] * 3, stats["names"]["duplicate"])
+            self.assertEqual(stats["docs"], sum(stats["counts"].values()))
+            self.assertIn("repeated record 5 skipped; 3 holds the most text", out)
+
+    def test_two_editions_that_share_a_filename_still_stop_the_run(self):
+        self.install(docs=[{"_id": n, "title": "Ruth", "language": "he", "versionTitle": v, "chapter": "x"}
+                           for n, v in enumerate(("Edition A", "edition a"))])
+        with self.assertRaisesRegex(RuntimeError, "same filename"):
+            self.run_captured(run_versions_export_he_only, FakeExport())
+
     @staticmethod
     def _pair(title):
         return [{"title": title, "language": "he", "versionTitle": v,

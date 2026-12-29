@@ -487,10 +487,22 @@ def _version_text_is_empty(node) -> bool:
     return False
 
 
+def _version_text_length(node) -> int:
+    """How many non-whitespace characters a version's text tree holds."""
+    if isinstance(node, str):
+        return len("".join(node.split()))
+    if isinstance(node, dict):
+        node = node.values()
+    elif not isinstance(node, (list, tuple)):
+        return 0
+    return sum(_version_text_length(child) for child in node)
+
+
 VERSION_CLASSES = (
     "written",
     "empty",            # the version's text tree holds no non-whitespace string
     "no_version_title", # version document without a usable versionTitle
+    "duplicate",        # another record of the same edition holds more text
     "bad_ref",          # Ref(title) raised
     "virtual_nodes",    # upstream refuses indexes with virtual leaf nodes
     "index_error",      # library.get_index raised
@@ -566,8 +578,9 @@ def run_versions_export_he_only(ex) -> dict:
 
     reset_warning_budget()
     counts = {}
+    records = {}
     unusable_titles = []
-    for doc in db.texts.find({"language": "he"}, {"title": 1, "license": 1}):
+    for doc in db.texts.find({"language": "he"}, {"title": 1, "license": 1, "versionTitle": 1}):
         title = doc.get("title")
         if _unusable_version_title(title):
             # Kept out of this pass's population — but named, because a value
@@ -580,6 +593,9 @@ def run_versions_export_he_only(ex) -> dict:
             continue
         if title and not ex.text_is_copyright(doc):
             counts[title] = counts.get(title, 0) + 1
+            version_title = doc.get("versionTitle")
+            if isinstance(version_title, str):
+                records[title, version_title] = records.get((title, version_title), 0) + 1
     if unusable_titles:
         print(f"⚠️  {len(unusable_titles)} he text(s) have a non-scalar title "
               f"(embedded document / array) or a falsy non-string title "
@@ -594,6 +610,22 @@ def run_versions_export_he_only(ex) -> dict:
     total = sum(counts[t] for t in multi)
     print(f"📋 {len(multi)} titles with 2+ non-copyright Hebrew versions "
           f"(of {len(counts)} titles) → {total} version docs to export", flush=True)
+
+    # Sefaria can hold one edition in several records of the same title and
+    # versionTitle (five of a 1911 Ecclesiastes on 2026-12-29). They are one
+    # edition with one filename: export the fullest record and name the others.
+    # The lowest _id decides a tie, so every run of a dump picks the same one.
+    repeated = {key for key, n in records.items() if n > 1}
+    fullest = {}
+    if repeated:
+        titles = sorted({title for title, _ in repeated}, key=str)
+        for text in db.texts.find({"language": "he", "title": {"$in": titles}}):
+            key = (text.get("title"), text.get("versionTitle"))
+            if not isinstance(key[1], str) or key not in repeated or ex.text_is_copyright(text):
+                continue
+            rank = (-_version_text_length(text.get("chapter")), str(text.get("_id")))
+            if key not in fullest or rank < fullest[key]:
+                fullest[key] = rank
 
     tally = {name: 0 for name in VERSION_CLASSES}
     names = {name: [] for name in VERSION_CLASSES if name != "written"}
@@ -652,13 +684,20 @@ def run_versions_export_he_only(ex) -> dict:
         if not filename or filename.lower() == "merged":
             raise RuntimeError(
                 f"version filename collides with merged.json: {title} / {version_title!r}")
+        label = f"{title} / {version_title}"
+        kept = fullest.get((title, version_title))
+        if kept and str(text.get("_id")) != kept[1]:
+            warn_capped("duplicate version", f"⚠️  {label}: repeated record {text.get('_id')} "
+                        f"skipped; {kept[1]} holds the most text")
+            record("duplicate", label)
+            report_progress()
+            continue
         key = (title, filename.lower())
         if key in seen_filenames:
             raise RuntimeError(
                 f"two versions collapse to the same filename: {title} / {version_title!r}")
         seen_filenames.add(key)
 
-        label = f"{title} / {version_title}"
         if _version_text_is_empty(text.get("chapter")):
             record("empty", label)
             report_progress()
