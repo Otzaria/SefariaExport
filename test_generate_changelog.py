@@ -46,12 +46,14 @@ class Fixture:
             path.write_text(json.dumps(merged if merged is not None else doc, ensure_ascii=False),
                             encoding="utf-8")
 
-    def version(self, category, en, filename, title):
+    def version(self, category, en, filename, title, **fields):
         rel = f"json/{category}/{en}/{filename}.json"
         self.new[f"./{rel}"] = sha(1000 + len(self.new))
         path = self.exports / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"versionTitle": title}), encoding="utf-8")
+        doc = {"versionTitle": title, "language": "he", "actualLanguage": "he", "text": [], **fields}
+        path.write_text(json.dumps({k: v for k, v in doc.items() if v is not None}, ensure_ascii=False),
+                        encoding="utf-8")
 
     def schema(self, en, he, he_categories, authors=(), file_name=None):
         doc = {"title": en, "heTitle": he, "authors": [dict(a) for a in authors],
@@ -176,6 +178,27 @@ class DisplayFilterTest(unittest.TestCase):
         self.assertEqual(["Book C"], self.ens(diff, "added"))
         self.assertEqual([], diff["versions"]["added"])
 
+    def test_an_author_without_a_hebrew_name_matches_by_his_other_names(self):
+        for en in ("By Slug", "By English", "By Table"):
+            self.f.book("new", "Musar", en, en, 7)
+        self.f.schema("By Slug", "א", ["מוסר"], [{"he": "", "en": "Shai Agnon", "slug": "agnon"}])
+        self.f.schema("By English", "ב", ["מוסר"], [{"en": "Someone", "slug": "x"}])
+        self.f.schema("By Table", "ג", ["מוסר"], [{"he": " ", "en": "Joseph Albo", "slug": "joseph-albo"}])
+        self.f.authors_json([{"slug": "agnon", "titles": [{"lang": "he", "text": "שי עגנון"}]}])
+        self.f.blacklist("authors.txt", "שי עגנון", "Someone", "יוסף אלבו")
+        _, diff = self.f.run()
+        self.assertEqual([], self.ens(diff, "added"))
+
+    def test_a_name_the_importer_passes_over_does_not_hide_a_book(self):
+        """Hebrew, then the slug's table, then English: only the first one found is the author's name."""
+        for en in ("Has Hebrew", "Has Table"):
+            self.f.book("new", "Musar", en, en, 7)
+        self.f.schema("Has Hebrew", "א", ["מוסר"], [{"he": "פלוני", "en": "Joseph Albo", "slug": "joseph-albo"}])
+        self.f.schema("Has Table", "ב", ["מוסר"], [{"he": "", "en": "Nissim Gaon", "slug": "nissim-gaon"}])
+        self.f.blacklist("authors.txt", "Joseph Albo", "יוסף אלבו", "Nissim Gaon")
+        _, diff = self.f.run()
+        self.assertEqual(["Has Hebrew", "Has Table"], self.ens(diff, "added"))
+
     def test_path_entry_matches_the_flattened_hebrew_path(self):
         self.f.book("new", "Talmud/Bavli", "Chiddushim", "חידושים", 7)
         self.f.schema("Chiddushim", "חידושים", ["תלמוד", "בבלי", "ראשונים"])
@@ -291,6 +314,62 @@ class DisplayFilterTest(unittest.TestCase):
         code, diff = self.f.run(exports=False)
         self.assertEqual(0, code)
         self.assertEqual([], diff["books"]["added"])
+
+
+class NewVersionsTest(unittest.TestCase):
+    """A new edition is announced only when SefariaVersionsImporter would write a row for it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.f = Fixture(tmp.name)
+        for en, he in (("Genesis", "בראשית"), ("Tafsir Rasag", "תפסיר רס\"ג")):
+            for side in ("old", "new"):
+                self.f.book(side, "Tanakh", en, he, 1)
+            self.f.schema(en, he, ["תנ\"ך"])
+        self.f.blacklist("books.txt", "ספר אחר")
+
+    def announced(self, **run):
+        code, diff = self.f.run(**run)
+        self.assertEqual(0, code)
+        return [(v["book_he"], v["version"], v["exact"]) for v in diff["versions"]["added"]]
+
+    def test_the_two_foreign_editions_announced_on_2026_12_29_are_not(self):
+        arabic = ("Eliyahu Freedman's Rendering of the Judeo-Arabic in the Classical Arabic Script [ar]")
+        english = "Eliyahu Freedman's English Translation of the Judeo Arabic"
+        self.f.version("Tanakh", "Genesis", "arabic", arabic, actualLanguage="ar")
+        self.f.version("Tanakh", "Tafsir Rasag", "english", english, actualLanguage="en")
+        self.f.version("Tanakh", "Genesis", "hebrew", "Mikraot Gedolot")
+        self.assertEqual([("בראשית", "Mikraot Gedolot", True)], self.announced())
+        self.assertIn(f"Genesis | {arabic} (actualLanguage=ar)", self.f.stdout)
+        self.assertIn(f"Tafsir Rasag | {english} (actualLanguage=en)", self.f.stdout)
+
+    def test_yiddish_and_judeo_arabic_are_foreign_like_in_the_importer(self):
+        for code in ("yi", "jrb"):
+            self.f.version("Tanakh", "Genesis", code, f"Edition {code}", actualLanguage=code)
+        self.assertEqual([], self.announced())
+
+    def test_files_the_importer_cannot_use_are_not_announced(self):
+        self.f.version("Tanakh", "Genesis", "no-text", "No text", text=None)
+        self.f.version("Tanakh", "Genesis", "no-title", None)
+        self.f.version("Tanakh", "Genesis", "broken", "Broken")
+        (self.f.exports / "json/Tanakh/Genesis/broken.json").write_text("{", encoding="utf-8")
+        self.assertEqual([], self.announced())
+
+    def test_a_missing_language_is_announced_with_a_warning_because_the_build_fails_on_it(self):
+        self.f.version("Tanakh", "Genesis", "unknown", "Unknown language", actualLanguage=None)
+        self.assertEqual([("בראשית", "Unknown language", True)], self.announced())
+        self.assertIn("::warning::", self.f.stdout)
+        self.assertIn("no actualLanguage", self.f.stdout)
+
+    def test_an_edition_whose_file_is_not_there_to_read_is_still_announced(self):
+        self.f.version("Tanakh", "Genesis", "gone", "Gone")
+        (self.f.exports / "json/Tanakh/Genesis/gone.json").unlink()
+        self.assertEqual([("בראשית", "gone", False)], self.announced())
+
+    def test_the_machine_run_keeps_foreign_editions(self):
+        self.f.version("Tanakh", "Genesis", "arabic", "Arabic", actualLanguage="ar")
+        self.assertEqual([("בראשית", "Arabic", True)], self.announced(filtered=False))
 
 
 class NormalizationTest(unittest.TestCase):
@@ -430,7 +509,7 @@ class StageDifferentialTest(unittest.TestCase):
         f.version("Musar", "Fresh", "Some Edition", "Some Edition")
         f.version("Musar", "Fresh", "Black Edition", "Black Edition")
         f.version("Musar", "Changed", "Unreadable", "x")
-        (f.exports / "json" / "Musar" / "Changed" / "Unreadable.json").write_text("{", encoding="utf-8")
+        (f.exports / "json" / "Musar" / "Changed" / "Unreadable.json").unlink()
         f.authors_json([{"slug": "b", "titles": [{"lang": "he", "text": "הרב יוסף כהן"}]}])
         lists = {
             "books_blacklist.txt": "\ufeff# comment\nחסום\n\\תלמוד\\בבלי\\ראשונים\\חידושים\nקב הישר\n",
