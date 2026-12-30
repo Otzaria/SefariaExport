@@ -22,4 +22,7 @@ jobs:
         run: python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata pillow unicodecsv==0.14.1 "pymongo==4.15.*"
 
       - name: Run exporter and release-tool tests
+        env:
+          # Run the container test here only: Docker Hub must not be able to stop a release.
+          SELECTION_CONTAINER_TEST: '1'
         run: python3 -m unittest discover -v

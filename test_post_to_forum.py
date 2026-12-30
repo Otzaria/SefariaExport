@@ -273,5 +273,231 @@ class HebrewDateTest(unittest.TestCase):
                             post_to_forum.heb_date(date(2026, 9, 2)))
 
 
+def selected(he, decision, new=True, **changes):
+    return {"en": f"{he} (en)", "he": he, "category": "הלכה", "authors": [], "decision": decision,
+            "rule": f"כלל {decision}", "held": False, "line": he, "approvals": [], "registered": False, "new": new,
+            **changes}
+
+
+def author(he, slug, decision="undecided", shared=False, library_books=0):
+    return {"he": he, "slug": slug, "decision": decision, "shared": shared, "library_books": library_books}
+
+
+def edition(book, title, decision="undecided", new=True, **changes):
+    return {"book_en": f"{book} (en)", "book_he": book, "book_line": book, "title": title, "decision": decision,
+            "rule": f"כלל {decision}", "held": False, "shared": False, "registered": False, "new": new, **changes}
+
+
+class SelectionPostTest(unittest.TestCase):
+    """The post once SeforimLibrary decides book by book: decide, enters by a rule, stays out by a rule."""
+
+    def post(self, books=(), editions=(), blockers=(), alerts=(), turn=0):
+        diff = {"new_tag": "t", "has_baseline": True, "books": {"added": [{"en": "RAW", "he": "גולמי"}]},
+                "selection": {"inputs": {"seforim_library": "abc", "otzaria_library": "def", "fordb": "f"},
+                              "blockers": list(blockers), "alerts": list(alerts),
+                              "books": list(books), "editions": list(editions)}}
+        return post_to_forum.build_new_books_thread_post(diff, "היום", turn)
+
+    def blocks(self, text):
+        return [b.split("\n```")[0].splitlines() for b in text.split("```\n")[1::2]]
+
+    def section(self, text, heading):
+        self.assertIn(f"## {heading}\n", text)
+        return text.split(f"## {heading}\n")[1].split("\n## ")[0]
+
+    def test_each_item_is_in_the_group_of_its_decision(self):
+        text, content = self.post([selected("ממתין", "undecided"), selected("נכנס", "allow"),
+                                   selected("חסום", "reject")])
+        self.assertTrue(content)
+        decide = self.section(text, "צריך להחליט")
+        enters = self.section(text, "נכנסים, ואין צורך לאשר")
+        stays = self.section(text, "נשארים בחוץ, ואין צורך לפסול")
+        self.assertIn("**ממתין** (ממתין (en)): ללא מחבר. הלכה. _כלל undecided_", decide)
+        self.assertIn("**כלל allow**: «נכנס»", enters)
+        self.assertIn("**כלל reject**: «חסום»", stays)
+        for name, own in (("ממתין", decide), ("«נכנס»", enters), ("«חסום»", stays)):
+            self.assertEqual(text.count(name), own.count(name), name)
+        self.assertNotIn("גולמי", text)  # the raw diff is not a decision
+
+    def test_the_paste_lines_are_exactly_what_the_lists_read(self):
+        authors = [author("פלוני", "ploni"), author("אלמוני", "almoni", "allow", library_books=7)]
+        text, _ = self.post([selected('ספר "א"', "undecided", authors=authors)], [edition("ישן", "Ed, 1900")])
+        self.assertEqual([['ספר "א"'], ["פלוני | ploni"], ["ישן | Ed, 1900"]], self.blocks(text))
+        self.assertNotIn("כבר יש בספרייה ספרים", text)
+        for name in ("books_whitelist", "books_blacklist", "authors_whitelist", "authors_blacklist",
+                     "white_versions", "black_versions"):
+            self.assertIn(f"({post_to_forum.LISTS_URL}{name}.txt)", text)
+
+    def test_a_held_book_gets_its_reason_and_only_a_line_that_blocks(self):
+        text, _ = self.post([selected("כפול", "undecided", held=True, rule="יש ספר של אוצריא בשם הזה",
+                                      authors=[author("פלוני", "p")])])
+        self.assertIn("יש ספר של אוצריא בשם הזה", text)
+        self.assertEqual(1, text.count("```\nכפול\n```"))
+        self.assertIn("books_blacklist.txt)", text)
+        self.assertNotIn("whitelist.txt)", text)
+
+    def test_a_book_that_is_approved_already_is_told_to_remove_every_line_first(self):
+        """A book in both lists stops the build, whichever of its names each of them holds."""
+        for held in (True, False):
+            text, _ = self.post([selected("כפול", "undecided", held=held, approvals=["Double", "כפול"],
+                                          authors=[author("פלוני", "p")])])
+            self.assertEqual([["Double", "כפול"], ["כפול"]], self.blocks(text))
+            self.assertLess(text.index("**למחוק**"), text.index("ורק אז להוסיף ל־[books_blacklist.txt]"))
+            self.assertNotIn("לאשר ספר", text)
+
+    def test_no_line_blocks_more_than_the_item_it_is_offered_for(self):
+        """Blocking an author, or an edition in all books, takes out what the library already holds."""
+        text, _ = self.post([selected("חדש", "undecided", authors=[author("פלוני", "p", library_books=10)]),
+                             selected("עוד", "undecided", authors=[author("אלמוני", "a", library_books=1)]),
+                             selected("אחר", "undecided", authors=[author("חדש לגמרי", "n")])],
+                            [edition(b, "Vilna") for b in "אבג"])
+        for paragraph in text.split("\n\n"):
+            if "```" in paragraph:
+                self.assertNotIn("authors_blacklist.txt", paragraph)
+                if "```\nVilna\n" in paragraph:
+                    self.assertNotIn("black_versions.txt", paragraph)
+        self.assertIn("כבר יש בספרייה ספרים של «פלוני» (10 ספרים), «אלמוני» (ספר אחד).", text)
+        self.assertIn("חסימת מהדורה בכל הספרים", text)
+
+    def test_an_edition_whose_name_is_shared_gets_no_line(self):
+        text, _ = self.post(editions=[edition("ישן", "וילנא", shared=True), edition("ישן", "Other")])
+        self.assertEqual([["ישן | Other"]], self.blocks(text))
+        self.assertIn("* «ישן»: וילנא\n", text)
+
+    def test_authors_who_share_a_name_get_no_line(self):
+        text, _ = self.post([selected("א", "undecided", authors=[author("יוסף כהן", "a", shared=True, library_books=3)]),
+                             selected("ב", "undecided", authors=[author("יוסף כהן", "b", shared=True, library_books=3)])])
+        self.assertEqual([["א", "ב"]], self.blocks(text))
+        self.assertIn("אין כאן שורת אישור למחבר «יוסף כהן»:", text)
+        self.assertNotIn("authors_whitelist.txt", text)
+
+    def test_an_edition_without_a_language_is_sent_to_the_exporter_and_not_to_the_lists(self):
+        text, content = self.post(editions=[edition("ישן", "Broken", held=True)], blockers=["«ישן | Broken»: סיבה"])
+        self.assertTrue(content)
+        self.assertIn("* «ישן»: Broken", self.section(text, "⛔ הבנייה תיעצר עד להכרעה"))
+        self.assertIn(f"]({post_to_forum.EXPORTER_URL})", text)
+        self.assertNotIn("versions.txt", text)
+        self.assertNotIn("```", text)
+
+    def test_an_edition_of_many_books_is_offered_as_one_line(self):
+        text, _ = self.post(editions=[edition(b, "Series") for b in "אבג"] + [edition("ד", "Single")])
+        self.assertEqual([["Series"], ["א | Series", "ב | Series", "ג | Series", "ד | Single"]], self.blocks(text))
+
+    def test_whatever_waits_returns_every_week_with_its_lines(self):
+        """A week whose decisions failed, or whose post was not sent, must not hide what arrived in it."""
+        text, content = self.post([selected("ותיק", "undecided", new=False)], [edition("ישן", "Old", new=False)])
+        self.assertTrue(content)
+        self.assertEqual([["ותיק"], ["ישן | Old"]], self.blocks(text))
+        text, _ = self.post([selected("ותיק", "undecided", new=False), selected("חדש", "undecided")])
+        self.assertLess(text.index("### ספרים חדשים (1)"), text.index("### ספרים שממתינים משבועות קודמים (1)"))
+
+    def test_what_leaves_the_library_is_marked(self):
+        text, _ = self.post([selected("היה", "reject", new=False, registered=True)],
+                            [edition("ישן", "Was", "reject", new=False, registered=True)])
+        stays = self.section(text, "נשארים בחוץ, ואין צורך לפסול")
+        self.assertIn("«היה» (יוצא מהספרייה)", stays)
+        self.assertIn("המהדורה «Was» (יוצאת מהספרייה) של ישן", stays)
+
+    def test_a_blocker_comes_first_and_is_enough_for_a_post(self):
+        text, content = self.post(blockers=["סיבה"])
+        self.assertTrue(content)
+        self.assertLess(text.index("סיבה"), text.index("## צריך להחליט"))
+
+    def test_an_alert_is_enough_for_a_post(self):
+        """A renamed edition, for one: nothing to decide, and nobody would hear of it otherwise."""
+        text, content = self.post(alerts=["ספריא שינתה שם של מהדורה"])
+        self.assertTrue(content)
+        self.assertIn("ספריא שינתה שם של מהדורה", self.section(text, "לתשומת לב"))
+        self.assertFalse(self.post()[1])
+
+    def assert_whole(self, text):
+        """Within the limit, and every block of lines to paste is closed and explained."""
+        self.assertLessEqual(len(text), post_to_forum.MAX_POST_LENGTH)
+        self.assertIn("forum_changelog_diff.json", text)
+        self.assertEqual(0, text.count("```") % 2)
+        self.assertTrue(text.endswith("\n"))
+        self.assertNotRegex(text, r"\n#+ [^\n]*\n*$")  # a heading with nothing under it
+
+    def test_a_huge_update_fits_the_forum_and_cuts_information_before_decisions(self):
+        text, _ = self.post([selected(f"נכנס {i}", "allow") for i in range(5000)]
+                            + [selected(f"ותיק {i}", "undecided", new=False) for i in range(3000)]
+                            + [selected(f"ממתין {i}", "undecided") for i in range(30)])
+        self.assert_whole(text)
+        self.assertIn("ועוד 4995", text)
+        for i in range(30):
+            self.assertIn(f"\nממתין {i}\n", text)
+        self.assertIn("### ספרים שממתינים משבועות קודמים (3000)", text)
+
+    def weeks_until_all_seen(self, items, post):
+        """With as many items as fit each week: titles differ in length, so their number does too."""
+        seen, fitted = set(), set()
+        for week in range(len(items)):
+            text = post(2000 + week)
+            self.assert_whole(text)
+            self.assertIn("שיופיעו בתורם בהודעות הבאות", text)
+            shown = {line for block in self.blocks(text) for line in block}
+            fitted.add(len(shown))
+            seen |= shown
+            if items <= seen:
+                return week + 1, fitted
+        self.fail(f"{len(items - seen)} items were never shown")
+
+    def test_a_list_that_is_too_long_shows_every_item_in_its_turn(self):
+        names = [f"ספר {i:04} " + "א" * (20 if i < 500 else 120) for i in range(1000)]
+        waiting = [selected(name, "undecided", new=False) for name in names]
+        weeks, fitted = self.weeks_until_all_seen(set(names), lambda turn: self.post(waiting, turn=turn)[0])
+        self.assertGreater(len(fitted), 1)
+        self.assertLessEqual(weeks, 2.7 * len(names) / min(fitted))
+        series = [edition(f"ישן {i:04} {n}", f"Series {i:04} " + "E" * 60, new=False) for i in range(300) for n in "אבג"]
+        lines = {e["title"] for e in series} | {f"{e['book_he']} | {e['title']}" for e in series}
+        self.weeks_until_all_seen(lines, lambda turn: self.post(editions=series, turn=turn)[0])
+
+    def test_the_turn_reaches_every_item_whatever_the_length_and_the_number_shown(self):
+        for length in (2, 3, 10, 97, 100, 256, 1000):
+            for cap in (1, 3, 25):
+                items, now = list(range(length)), 105_000
+                shown = {i for turn in range(now, now + int(2.7 * length / cap) + 2)
+                         for i in post_to_forum.capped(items, cap, turn)[0]}
+                self.assertEqual(length, len(shown), (length, cap))
+
+    def test_no_length_of_any_kind_cuts_a_segment(self):
+        many = range(3000)
+        books = [selected(f"ספר {i} " + "א" * 200, d, new=n) for i in many for d, n in
+                 (("undecided", True), ("undecided", False), ("allow", True), ("reject", True))]
+        editions = [edition(f"ספר {i}", f"{i % 900} " + "E" * 200, new=n) for i in many for n in (True, False)]
+        long = ["מילה " * 20000] * 50
+        for post in (self.post(books), self.post((), editions), self.post(books, editions, long, long),
+                     self.post((), (), long), self.post([selected("א" * 40000, "undecided")])):
+            self.assert_whole(post[0])
+
+    def test_the_plain_posts_fit_the_forum_too(self):
+        many = [{"en": f"Book {i}", "he": f"ספר מספר {i}", "old_category": "א", "new_category": "ב",
+                 "old_he": f"ישן {i}", "new_he": f"חדש {i}", "reason": "title", "old_name": "ש"} for i in range(4000)]
+        diff = {"new_tag": "t", "has_baseline": True, "selection": {"error": "הרשת נפלה " * 5000},
+                "books": {k: many for k in ("added", "previously_blocked", "he_renamed", "moved", "content_changed",
+                                            "removed")},
+                "versions": {"added": [{"book_he": b["he"], "version": "V" * 60} for b in many]}}
+        text, _ = post_to_forum.build_new_books_thread_post(diff, "היום")
+        self.assert_whole(text)
+        self.assertLess(text.index("הרשת נפלה"), text.index("## ספרים חדשים"))
+        for build in (post_to_forum.build_changes_post, post_to_forum.build_new_books_post):
+            text, _ = build(diff, "היום")
+            self.assert_whole(text)
+            self.assertIn("ועוד ", text)
+
+    def test_a_failed_selection_keeps_the_old_post_and_says_so(self):
+        diff = {"new_tag": "t", "has_baseline": True, "selection": {"error": "הרשת נפלה"},
+                "books": {"added": [{"en": "X", "he": "ספר"}]}}
+        text, content = post_to_forum.build_new_books_thread_post(diff, "היום")
+        self.assertTrue(content)
+        self.assertIn("ספר", text)
+        self.assertIn("הרשת נפלה", text)
+
+    def test_a_diff_without_decisions_gives_the_post_of_before(self):
+        diff = {"new_tag": "t", "has_baseline": True, "books": {"added": [{"en": "X", "he": "ספר"}]}}
+        self.assertEqual(post_to_forum.build_new_books_post(diff, "היום"),
+                         post_to_forum.build_new_books_thread_post(diff, "היום"))
+
+
 if __name__ == "__main__":
     unittest.main()

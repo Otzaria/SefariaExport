@@ -120,7 +120,7 @@ jobs:
         run: |
           python3 issue8_baseline.py
           python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata
-          python3 -m unittest -v test_link_visibility.py test_release_contract.py test_downstream_intent.py test_reconcile_downstream.py test_dead_letter_acknowledgements.py test_resolve_release_chain_head.py test_release_workflow_contract.py test_post_to_forum.py test_generate_changelog.py test_export_accounting.py test_legacy_link_refs.py test_critical_indexes.py
+          python3 -m unittest -v test_link_visibility.py test_release_contract.py test_downstream_intent.py test_reconcile_downstream.py test_dead_letter_acknowledgements.py test_resolve_release_chain_head.py test_release_workflow_contract.py test_post_to_forum.py test_generate_changelog.py test_selection_report.py test_export_accounting.py test_legacy_link_refs.py test_critical_indexes.py
 
       - name: Validate optional orchestration identity
         env:
@@ -344,6 +344,18 @@ jobs:
         # runner's python3 by "Validate release tooling"; a second pip run here
         # only re-resolved the same four packages.
         run: bash ./22_generate_changelog.sh
+
+      # What SeforimLibrary's lists decide about every new book and edition, for the forum post.
+      # A step of its own because it runs another repository's code: it gets no token, and
+      # selection_report.py keeps that code in a container.  It writes only the forum copy, reports
+      # its own failures there, and past the time limit the release goes on without it.
+      - name: Ask SeforimLibrary what enters, for the forum post
+        if: steps.previous.outputs.is_initial == 'false'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: >-
+          python3 selection_report.py forum_changelog_diff.json --machine-json changelog_diff.json
+          --old-manifest prev_manifest.txt --new-manifest manifest.txt --exports-dir exports
 
       - name: Build canonical release metadata
         id: metadata

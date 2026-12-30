@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import time
+from collections import Counter, defaultdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -14,6 +15,17 @@ TZ = ZoneInfo("Asia/Jerusalem")
 # tight loop — the tight loop silently lost every second post.
 DEFAULT_POST_DELAY_SECONDS = 4.0
 DEFAULT_POST_ATTEMPTS = 4
+
+# The forum refuses a post of more than 32767 characters; the footer is added later.
+MAX_POST_LENGTH = 32000
+# One reason or alert; some of them name every book they are about.
+MAX_ITEM_LENGTH = 1500
+# Where a pasted line goes: the live lists, which the next build reads when it is dispatched.
+LISTS_URL = "https://github.com/Otzaria/SeforimLibrary/edit/otzaria/generator/sefariasqlite/src/jvmMain/resources/"
+GUIDE_URL = "https://github.com/Otzaria/SeforimLibrary/blob/otzaria/docs/SEFARIA_SELECTION.md"
+EXPORTER_URL = "https://github.com/Otzaria/SefariaExport"
+# An edition that arrives in this many books at once is offered as one line for all of them.
+SHARED_EDITION_BOOKS = 3
 
 
 def truthy(val, default=True):
@@ -90,47 +102,263 @@ def unblocked_lines(books):
     return sorted(out)
 
 
+REST = "הרשימה המלאה בקובץ `forum_changelog_diff.json` של העדכון."
+
+GOLDEN_RATIO = (1 + 5 ** 0.5) / 2
+
+
+def capped(items, cap, turn=None):
+    """(the items to show, a line about the rest).
+
+    With `turn`, the number of the week, the list starts elsewhere every week.  Multiples of the
+    golden ratio leave no gap above ~2.7/n after n weeks, so every item gets its turn, also when the
+    number that fits changes from post to post."""
+    if cap is None or len(items) <= cap:
+        return items, ""
+    start = int((turn or 0) * GOLDEN_RATIO % 1 * len(items))
+    later = "" if turn is None else ", שיופיעו בתורם בהודעות הבאות"
+    return (items[start:] + items[:start])[:cap], f"\nועוד {len(items) - cap}{later}; {REST}\n"
+
+
+def number_of_books(count):
+    return "ספר אחד" if count == 1 else f"{count} ספרים"
+
+
+def clipped(text):
+    return text if len(text) <= MAX_ITEM_LENGTH else text[:MAX_ITEM_LENGTH].rsplit(" ", 1)[0] + " …"
+
+
+def fitted(render, levels):
+    """The first of `levels` whose post the forum accepts.
+
+    `render(*level)` returns whole segments, the title first and the least important last.  When
+    the shortest level is still too long, segments are left out from the end; none is ever cut in
+    the middle, which would break its list or its block of lines to paste.
+    """
+    for level in levels:
+        segments = render(*level)
+        if sum(map(len, segments)) <= MAX_POST_LENGTH:
+            return "".join(segments)
+    note = f"\n**ההודעה קוצרה.** {REST}\n"
+    while sum(map(len, segments)) + len(note) > MAX_POST_LENGTH:
+        segments.pop()
+    return "".join(segments) + note
+
+
+def list_segments(sections, cap):
+    """One segment for each (heading, lines) that has lines."""
+    out = []
+    for heading, lines in sections:
+        if lines:
+            shown, rest = capped(lines, cap)
+            out.append(f"\n## {heading}:\n{bullets(shown)}\n{rest}")
+    return out
+
+
+PLAIN_LEVELS = ((None,), (300,), (100,), (30,), (10,))
+
+
 def build_changes_post(diff, date):
     """'שינויים בספרים' post: renames, moves, content updates, removals."""
     books = diff.get("books", {})
-    removed = sorted({he_of(b) for b in books.get("removed", [])})
-    content = sorted({he_of(b) for b in books.get("content_changed", [])})
-    renamed = rename_lines(books.get("he_renamed", []), books.get("en_renamed", []))
-    moved = sorted(move_lines(books.get("moved", [])))
-
-    has_content = bool(renamed or moved or content or removed)
-
-    parts = [f"# עדכון ספריית ספריא (Sefaria) — שינויים בספרים\n", f"**עדכון {date}**\n"]
-    if renamed:
-        parts.append(f"\n## שינויי שם (שם קודם ⟶ שם חדש):\n{bullets(renamed)}\n")
-    if moved:
-        parts.append(f"\n## ספרים שהועברו:\n{bullets(moved)}\n")
-    if content:
-        parts.append(f"\n## עודכנו/תוקנו הספרים הבאים:\n{bullets(content)}\n")
-    if removed:
-        parts.append(f"\n## הוסרו הספרים הבאים:\n{bullets(removed)}\n")
-    return "".join(parts), has_content
+    sections = (
+        ("שינויי שם (שם קודם ⟶ שם חדש)", rename_lines(books.get("he_renamed", []), books.get("en_renamed", []))),
+        ("ספרים שהועברו", sorted(move_lines(books.get("moved", [])))),
+        ("עודכנו/תוקנו הספרים הבאים", sorted({he_of(b) for b in books.get("content_changed", [])})),
+        ("הוסרו הספרים הבאים", sorted({he_of(b) for b in books.get("removed", [])})),
+    )
+    title = f"# עדכון ספריית ספריא (Sefaria) — שינויים בספרים\n**עדכון {date}**\n"
+    return (fitted(lambda cap: [title, *list_segments(sections, cap)], PLAIN_LEVELS),
+            any(lines for _, lines in sections))
 
 
-def build_new_books_post(diff, date):
+def build_new_books_post(diff, date, notice=""):
     """'ספרים חדשים' post: newly added books, books no longer blacklisted, new versions."""
     books = diff.get("books", {})
-    added = sorted({he_of(b) for b in books.get("added", [])})
-    unblocked = unblocked_lines(books.get("previously_blocked", []))
+    sections = (
+        ("ספרים חדשים", sorted({he_of(b) for b in books.get("added", [])})),
+        ("ספרים שנחסמו בעבר בשם או בנתיב קודם ואינם חסומים עוד", unblocked_lines(books.get("previously_blocked", []))),
+    )
     versions = version_lines(diff.get("versions", {}).get("added", []))
 
-    has_content = bool(added or unblocked or versions)
+    def render(cap):
+        segments = [f"# עדכון ספריית ספריא (Sefaria) — ספרים חדשים\n**עדכון {date}**\n{notice}",
+                    *list_segments(sections, cap)]
+        if versions:
+            # Pasteable `book | versionTitle` lines for triage into black_versions.txt.
+            shown, rest = capped(versions, cap)
+            segments.append(f"\n## גרסאות (מהדורות) חדשות:\n{code_block(shown)}{rest}")
+        return segments
 
-    parts = [f"# עדכון ספריית ספריא (Sefaria) — ספרים חדשים\n", f"**עדכון {date}**\n"]
-    if added:
-        parts.append(f"\n## ספרים חדשים:\n{bullets(added)}\n")
-    if unblocked:
-        parts.append(f"\n## ספרים שנחסמו בעבר בשם או בנתיב קודם ואינם חסומים עוד:\n{bullets(unblocked)}\n")
-    if versions:
-        # Pasteable `book | versionTitle` lines for triage into black_versions.txt.
-        block = "\n".join(versions)
-        parts.append(f"\n## גרסאות (מהדורות) חדשות:\n```\n{block}\n```\n")
-    return "".join(parts), has_content
+    return fitted(render, PLAIN_LEVELS), bool(versions or any(lines for _, lines in sections))
+
+
+def list_link(name):
+    return f"[{name}]({LISTS_URL}{name})"
+
+
+def code_block(lines):
+    return "```\n" + "\n".join(lines) + "\n```\n"
+
+
+def by_rule(books, editions, cap):
+    """One bullet for each rule, with everything it decided."""
+    groups = defaultdict(list)
+    for book in books:
+        leaves = " (יוצא מהספרייה)" if book["registered"] else ""
+        groups[book["rule"]].append(f"«{book['he']}»{leaves}")
+    books_of = defaultdict(list)
+    for edition in editions:
+        leaves = " (יוצאת מהספרייה)" if edition["registered"] else ""
+        books_of[edition["rule"], edition["title"], leaves].append(edition["book_he"])
+    for (rule, title, leaves), titles in books_of.items():
+        shown, rest = capped(titles, cap)
+        groups[rule].append(f"המהדורה «{title}»{leaves} של {', '.join(shown)}"
+                            + (f" ועוד {len(titles) - len(shown)}" if rest else ""))
+    lines = []
+    for rule, items in sorted(groups.items()):
+        shown, rest = capped(sorted(items), cap)
+        lines.append(f"**{rule}**: {', '.join(shown)}" + (f" ועוד {len(items) - len(shown)}" if rest else ""))
+    return bullets(lines) + "\n"
+
+
+def undecided_books(heading, books, cap, turn):
+    """Books that wait, with the lines that would settle them.  A line that blocks is offered only
+    for the book itself: blocking an author also takes out the books the library already holds."""
+    parts = [f"\n### {heading} ({len(books)})\n"]
+    shown, rest = capped(books, cap, turn)
+    lines = []
+    for book in shown:
+        authors = ", ".join(a["he"] for a in book["authors"]) or "ללא מחבר"
+        lines.append(f"**{book['he']}** ({book['en']}): {authors}. {book['category']}. _{book['rule']}_")
+    parts.append(bullets(lines) + "\n" + rest)
+    white, black = list_link("books_whitelist.txt"), list_link("books_blacklist.txt")
+    offered = [b for b in shown if not b["held"] and not b["approvals"]]
+    if offered:
+        parts.append(f"\nלאשר ספר: להדביק את השורה שלו ב־{white}. לחסום: ב־{black}.\n"
+                     + code_block(b["line"] for b in offered))
+    held = [b["line"] for b in shown if b["held"] and not b["approvals"]]
+    if held:
+        parts.append("\nלספרים הבאים אישור לא יעזור עד שהסיבה שלצדם תטופל. לחסום, כדי שלא יופיעו שוב: "
+                     f"ב־{black}.\n" + code_block(held))
+    approved = [b for b in shown if b["approvals"]]
+    if approved:
+        parts.append("\nהספרים הבאים כבר אושרו בשמם, ולא ייכנסו עד שהסיבה שלצדם תטופל. כדי לחסום אותם, קודם "
+                     f"**למחוק** מ־{white} את כל השורות האלה, כי ספר שנמצא בשתי הרשימות עוצר את הבנייה:\n"
+                     + code_block(line for b in approved for line in b["approvals"])
+                     + f"ורק אז להוסיף ל־{black}:\n" + code_block(b["line"] for b in approved))
+    undecided = {(a["he"], a["slug"]): a for b in offered for a in b["authors"] if a["decision"] == "undecided"}
+    authors = {f"{he} | {slug}" if slug else he: a for (he, slug), a in undecided.items() if not a["shared"]}
+    if authors:
+        parts.append(f"\nלאשר מחבר, עם כל ספריו מעכשיו: ב־{list_link('authors_whitelist.txt')}.\n" + code_block(authors))
+    shared = sorted({he for (he, _), a in undecided.items() if a["shared"]})
+    if shared:
+        parts.append(f"\nאין כאן שורת אישור למחבר {', '.join(f'«{he}»' for he in shared)}: השם שייך ליותר ממחבר אחד, "
+                     "או שכבר יש שורה בשם הזה, ושורה נוספת הייתה פוגעת בה. לאשר לפי ספר.\n")
+    if undecided:
+        present = {he: a["library_books"] for (he, _), a in undecided.items() if a["library_books"]}
+        parts.append(f"\n⚠️ חסימת מחבר, ב־{list_link('authors_blacklist.txt')}, מוציאה **גם את ספריו שכבר בספרייה**, "
+                     "ולכן אין לה כאן שורה מוכנה."
+                     + (" כבר יש בספרייה ספרים של " + ", ".join(f"«{he}» ({number_of_books(n)})" for he, n in present.items())
+                        + "." if present else "") + "\n")
+    return "".join(parts)
+
+
+def undecided_editions(heading, editions, cap, turn):
+    parts = [f"\n### {heading} ({len(editions)})\n"]
+    count = Counter(e["title"] for e in editions)
+    series = sorted(t for t, n in count.items() if n >= SHARED_EDITION_BOOKS and "|" not in t)
+    white, black = list_link("white_versions.txt"), list_link("black_versions.txt")
+    if series:
+        shown, rest = capped(series, cap, turn)
+        parts.append(f"\nלאשר בשורה אחת בכל הספרים, גם בספרים הבאים ({', '.join(f'«{t}»: {count[t]} ספרים' for t in shown)}): "
+                     f"ב־{white}.\n" + code_block(shown) + rest
+                     + f"\n⚠️ חסימת מהדורה בכל הספרים, ב־{black}, מוציאה אותה **גם מספרים שכבר בספרייה**, ולכן אין לה "
+                       "כאן שורה מוכנה.\n")
+    shown, rest = capped(editions, cap, turn)
+    lines = [f"{e['book_line']} | {e['title']}" for e in shown if not e["shared"]]
+    if lines:
+        parts.append(f"\n{'או ספר־ספר. ' if series else ''}לאשר: ב־{white}. לחסום: ב־{black}.\n" + code_block(lines))
+    shared = [f"«{e['book_he']}»: {e['title']}" for e in shown if e["shared"]]
+    if shared:
+        parts.append("\nלמהדורות הבאות אין כאן שורה: השם שלהן הוא גם השם העברי של מהדורה אחרת של אותו ספר, שכבר "
+                     f"בספרייה, ושורת חסימה הייתה מוציאה את שתיהן.\n{bullets(shared)}\n")
+    return "".join(parts) + rest
+
+
+def unreadable_editions(editions, cap):
+    """The importer refuses to guess their language, whatever the lists say."""
+    shown, rest = capped([f"«{e['book_he']}»: {e['title']}" for e in editions], cap)
+    return (f"\n### מהדורות שהייצוא שלהן פגום ({len(editions)})\n"
+            "אין בקובץ שלהן `actualLanguage`. **שורת אישור או חסימה לא תשחרר את הבנייה**; צריך לתקן את הייצוא "
+            f"ב־[SefariaExport]({EXPORTER_URL}) ולהריץ אותו שוב.\n{bullets(shown)}\n{rest}")
+
+
+def build_selection_post(diff, date, turn):
+    """'ספרים חדשים' post once SeforimLibrary approves books one by one: what waits for a decision,
+    what enters and what stays out by a rule.  `turn`: the number of the week, see capped()."""
+    selection = diff["selection"]
+    of = lambda kind, decision: sorted((item for item in selection[kind] if item["decision"] == decision),
+                                       key=lambda item: (item.get("he") or item["book_he"], item.get("title", "")))
+    books = of("books", "undecided")
+    unreadable = [e for e in of("editions", "undecided") if e["held"]]
+    editions = [e for e in of("editions", "undecided") if not e["held"]]
+    # Whatever waits returns every week with its lines: a post that failed or was cut loses nothing.
+    new_books, old_books = [b for b in books if b["new"]], [b for b in books if not b["new"]]
+    new_editions, old_editions = [e for e in editions if e["new"]], [e for e in editions if not e["new"]]
+    # Whatever enters is listed until the library holds it; a removal, until the library lost it.
+    entering = of("books", "allow"), of("editions", "allow")
+    staying = of("books", "reject"), of("editions", "reject")
+    blockers, alerts = ([clipped(text) for text in selection[kind]] for kind in ("blockers", "alerts"))
+    source = lambda repository, name: f"https://github.com/Otzaria/{repository}/tree/{selection['inputs'][name]}"
+
+    def render(new_cap, old_cap, info_cap):
+        segments = [f"# עדכון ספריית ספריא (Sefaria) — ספרים חדשים\n**עדכון {date}**\n"]
+        if blockers:
+            shown, rest = capped(blockers, new_cap)
+            segments.append(f"\n## ⛔ הבנייה תיעצר עד להכרעה\n{bullets(shown)}\n{rest}")
+        if unreadable:
+            segments.append(unreadable_editions(unreadable, new_cap))
+        waiting = ("מה שכאן **לא ייכנס** לספרייה עד שתתווסף לו שורה, ומופיע בכל הודעה עד שיוכרע. שורה שתיכנס לענף "
+                   "`otzaria` לפני שהבנייה מופעלת, בדרך כלל כחצי שעה אחרי ההודעה הזו, תיכלל כבר בבנייה הזו. מאוחר "
+                   f"יותר: בבנייה הבאה. [המדריך]({GUIDE_URL})\n")
+        segments.append("\n## צריך להחליט\n" + (waiting if books or editions else "אין מה להכריע.\n"))
+        for heading, items, segment, cap in (
+            ("ספרים חדשים", new_books, undecided_books, new_cap),
+            ("מהדורות חדשות של ספרים שכבר בספרייה", new_editions, undecided_editions, new_cap),
+            ("ספרים שממתינים משבועות קודמים", old_books, undecided_books, old_cap),
+            ("מהדורות שממתינות משבועות קודמים", old_editions, undecided_editions, old_cap),
+        ):
+            if items:
+                segments.append(segment(heading, items, cap, turn))
+        if any(entering):
+            segments.append(f"\n## נכנסים, ואין צורך לאשר\n{by_rule(*entering, info_cap)}")
+        if any(staying):
+            segments.append(f"\n## נשארים בחוץ, ואין צורך לפסול\n{by_rule(*staying, info_cap)}")
+        if alerts:
+            shown, rest = capped(alerts, info_cap)
+            segments.append(f"\n## לתשומת לב\n{bullets(shown)}\n{rest}")
+        segments.append(f"\nלפי [הרשימות]({source('SeforimLibrary', 'seforim_library')}) ו[ספרי אוצריא]"
+                        f"({source('otzaria-library', 'otzaria_library')}) בשעת ההודעה. שינוי בהם לפני הבנייה עשוי "
+                        "לשנות הכרעה.\n")
+        return segments
+
+    # What needs no decision is cut first, then what was already announced.
+    levels = ((None, None, None), (None, None, 25), (None, None, 5), (None, 100, 5), (None, 50, 5), (None, 25, 3), (100, 10, 3),
+              (40, 5, 3), (10, 3, 1), (3, 1, 1))
+    return fitted(render, levels), bool(blockers or alerts or books or editions or any(entering) or any(staying))
+
+
+def build_new_books_thread_post(diff, date, turn=0):
+    selection = diff.get("selection")
+    if selection is None:
+        return build_new_books_post(diff, date)
+    if "error" not in selection:
+        return build_selection_post(diff, date, turn)
+    notice = ("\n## ⛔ אין כאן חלוקה למה שנכנס ולמה שמחכה להכרעה\n"
+              f"{clipped(selection['error'])}\n\nספר או מהדורה חדשים שלא אושרו אינם נכנסים לספרייה. מה שמחכה להכרעה "
+              "יופיע, עם שורות להדבקה, בהודעה הבאה שהחישוב שלה יצליח.\n")
+    return build_new_books_post(diff, date, notice)[0], True
 
 
 def positive_number(name, default):
@@ -219,9 +447,10 @@ def main():
                          "release date when re-publishing a post that never landed")
     args = ap.parse_args()
 
-    as_of = None
     if args.as_of:
-        as_of = datetime.strptime(args.as_of, "%Y-%m-%d").date()
+        day = datetime.strptime(args.as_of, "%Y-%m-%d").date()
+    else:
+        day = datetime.now(tz=TZ).date()
 
     diff = load_json(args.diff_json, None)
     if not diff:
@@ -231,11 +460,11 @@ def main():
         print("⏭️  Initial release (no baseline) — skipping forum post.")
         return 0
 
-    date = heb_date(as_of)
+    date = heb_date(day)
     tag = args.tag or diff.get("new_tag", "")
 
     changes_text, has_changes = build_changes_post(diff, date)
-    new_books_text, has_new_books = build_new_books_post(diff, date)
+    new_books_text, has_new_books = build_new_books_thread_post(diff, date, turn=day.toordinal() // 7)
 
     if not (has_changes or has_new_books):
         print("⏭️  No book changes — skipping forum post.")

@@ -236,7 +236,7 @@ class ReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn("ALLOW_INITIAL: ${{ inputs.allow_initial_baseline }}",
                       self._step(workflow, "Resolve the exact previous immutable release"))
         self.assertIn("if: steps.previous.outputs.is_initial == 'false'", workflow)
-        self.assertEqual(2, workflow.count("if: steps.previous.outputs.is_initial == 'false'"))
+        self.assertEqual(3, workflow.count("if: steps.previous.outputs.is_initial == 'false'"))
 
     def test_distinct_exports_use_the_durable_pending_queue(self):
         root = Path(__file__).resolve().parent
@@ -493,6 +493,26 @@ class ReleaseWorkflowContractTest(unittest.TestCase):
                           ("Download and verify every uploaded asset", "verify"),
                           ("Publish verified release last", "publish")):
             self.assertIn(f"\n        id: {sid}\n", self._step(workflow, name), name)
+
+    def test_the_forum_decisions_run_without_a_token_and_cannot_hold_the_release(self):
+        """The step runs a script from another repository's moving branch, in a job that can publish."""
+        commands = []
+        for path, following in (("release.yml", "Build canonical release metadata"),
+                                ("publish-recovery.yml", "Build canonical release metadata")):
+            workflow = self._read(f".github/workflows/{path}")
+            step = self._step(workflow, "Ask SeforimLibrary what enters, for the forum post")
+            self.assertNotIn("env:", step, path)
+            self.assertNotIn("token", step.split("run:")[1].lower(), path)
+            self.assertIn("continue-on-error: true", step, path)
+            self.assertRegex(step, r"timeout-minutes: \d\d?\n")
+            self.assertLess(workflow.index("- name: Generate full machine changelog"), workflow.index(step), path)
+            self.assertLess(workflow.index(step), workflow.index(f"- name: {following}"), path)
+            commands.append(" ".join(step.split("run: >-")[1].split("\n\n")[0].split()))
+            # Neither does git hold one: every checkout drops its credentials.
+            self.assertEqual(workflow.count("uses: actions/checkout@"), workflow.count("persist-credentials: false"), path)
+            self.assertNotRegex(workflow.split("\n    steps:\n")[0], r"github\.token|secrets\.")
+        self.assertEqual(commands[0], commands[1])
+        self.assertNotIn("--without-container", commands[0])
 
     def test_the_publish_script_keeps_every_guard(self):
         script = self._read("publish_release.sh")

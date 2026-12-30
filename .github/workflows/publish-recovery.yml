@@ -113,7 +113,7 @@ jobs:
         run: |
           python3 issue8_baseline.py
           python3 -m pip install --quiet requests beautifulsoup4 pyluach tzdata
-          python3 -m unittest -v test_link_visibility.py test_release_contract.py test_downstream_intent.py test_reconcile_downstream.py test_dead_letter_acknowledgements.py test_resolve_release_chain_head.py test_release_workflow_contract.py test_post_to_forum.py test_generate_changelog.py test_release_checkpoint.py test_publish_release.py
+          python3 -m unittest -v test_link_visibility.py test_release_contract.py test_downstream_intent.py test_reconcile_downstream.py test_dead_letter_acknowledgements.py test_resolve_release_chain_head.py test_release_workflow_contract.py test_post_to_forum.py test_generate_changelog.py test_selection_report.py test_release_checkpoint.py test_publish_release.py
 
       - name: Download the checkpoint
         uses: actions/download-artifact@v6
@@ -188,6 +188,15 @@ jobs:
           [[ ${#parts[@]} -gt 0 ]]
           cat "${parts[@]}" | tar --zstd -xf - -C exports
           bash ./22_generate_changelog.sh
+
+      # As in release.yml.  A checkpoint that has the changelog already has these decisions.
+      - name: Ask SeforimLibrary what enters, for the forum post
+        if: steps.checkpoint.outputs.has_changelog == 'false' && steps.checkpoint.outputs.is_initial == 'false'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: >-
+          python3 selection_report.py forum_changelog_diff.json --machine-json changelog_diff.json
+          --old-manifest prev_manifest.txt --new-manifest manifest.txt --exports-dir exports
 
       # Always rebuilt (one read of the archive: 1.0-1.3 s for the
       # 1,003,596,125-byte archive, measured locally, see release_contract.py)
