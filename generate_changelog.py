@@ -10,7 +10,11 @@ identity we classify, with exact-match only (no fuzzy/similarity guessing):
   • content-changed       — same English title, sha256 differs (its own axis: a book may
                             also appear under renamed/moved, so no change is ever hidden)
 
-The blacklist-filtered display run also lists, under books.previously_blocked, books that
+The display run describes what SeforimLibrary would import: it drops blacklisted books and
+editions, books the importer cannot read, and new editions it writes no row for (any
+actualLanguage but "he", an unusable file).
+
+It also lists, under books.previously_blocked, books that
 SeforimLibrary would import now but that its current blacklists block under their previous
 title or path — they reach the library as new books.
 """
@@ -87,6 +91,22 @@ def book_path(he_categories, he_title):
     """SeforimLibrary's normalizedBookPath over its flattened Hebrew categories."""
     categories = flatten_talmud([sanitize_folder(c) for c in he_categories])
     return "/".join([sanitize_folder(c) for c in categories] + [sanitize_folder(he_title)])
+
+
+# SefariaAuthorNames.kt missingHebrewAuthorNames: authors whose Hebrew name Sefaria leaves empty.
+MISSING_HEBREW_AUTHORS = {
+    "abraham-cohen": "אברהם כהן",
+    "joseph-albo": "יוסף אלבו",
+    "meir-posner": "מאיר פוזנר",
+    "meshullam-feivush-heller": "משולם פייבוש הלר",
+    "nissim-chaim-moshe-mizrachi": "ניסים חיים משה מזרחי",
+    "nissim-gaon": "ניסים גאון",
+    "sherira-gaon": "שרירא גאון",
+    "shmuel-bornsztain-of-sochatchov": "שמואל בורנשטיין מסוכטשוב",
+    "yissachar-eilenburg": "יששכר בער איילנבורג",
+    "yisrael-friedman1": "ישראל פרידמן מרוז'ין",
+    "yitzchak-adarbi": "יצחק אדרבי",
+}
 
 
 # How SeforimLibrary sees one book: titles and authors to match; he_categories is None
@@ -269,10 +289,13 @@ class ExportIdentities:
         for entry in json_array(doc, "authors") or []:
             if not isinstance(entry, dict):
                 raise NotImported("author entry is not an object")
-            if (he := string_or_none(entry.get("he"))) is not None:
-                authors.append(he)
-                slug = string_or_none(entry.get("slug"))
-                authors += self.author_forms.get(slug.strip(), []) if slug is not None else []
+            # resolveSefariaAuthorName: one name, the first of these that is not blank. An English
+            # name counts only for an author without a Hebrew one.
+            slug = (string_or_none(entry.get("slug")) or "").strip()
+            name = ((string_or_none(entry.get("he")) or "").strip() or MISSING_HEBREW_AUTHORS.get(slug)
+                    or (string_or_none(entry.get("en")) or "").strip())
+            if name:
+                authors += [name, *self.author_forms.get(slug, [])]
         return Identity((en_title, he_title), primitive_contents(he_categories or []),
                         he_title, tuple(authors))
 
@@ -340,23 +363,40 @@ def version_records(manifest):
     return recs
 
 
-def read_version_titles(exports_dir, manifest_path):
-    """Exact (versionTitle, heVersionTitle) from the export file itself — the on-disk
-    filename is sanitized (parens/quotes stripped) and would not match the library's
-    exact key. (None, None) if unreadable."""
+# One per-version export file as SeforimLibrary's SefariaVersionsImporter reads it.
+# title is None when the exact versionTitle is unknown (no export to read); not_imported
+# is why the importer writes no row for the file, None when it writes one.
+VersionFile = namedtuple("VersionFile", "title he_title not_imported")
+
+
+def read_version_file(exports_dir, manifest_path):
+    """The exact titles come from the export file itself: the on-disk filename is sanitized
+    (parens/quotes stripped) and would not match the library's exact key."""
     if not exports_dir:
-        return None, None
+        return VersionFile(None, None, None)
     rel = manifest_path[2:] if manifest_path.startswith("./") else manifest_path
     full = os.path.join(exports_dir, rel)
-    try:
-        with open(full, encoding="utf-8") as fh:
-            doc = json.load(fh)
-        vt = (doc.get("versionTitle") or "").strip() or None
-        he = (doc.get("versionTitleInHebrew") or "").strip() or None
-        return vt, he
-    except Exception as e:
-        print(f"⚠️  Could not read exact version title from {full}: {e}", file=sys.stderr)
-        return None, None
+    if not os.path.isfile(full):
+        print(f"⚠️  Could not read exact version title from {full}: no such file", file=sys.stderr)
+        return VersionFile(None, None, None)
+    doc = read_json(full)
+    if not isinstance(doc, dict):
+        return VersionFile(None, None, "unparsable file")
+
+    def text(key):
+        return (string_or_none(doc.get(key)) or "").strip() or None
+
+    title, he_title, language = text("versionTitle"), text("versionTitleInHebrew"), text("actualLanguage")
+    if title is None or "text" not in doc:
+        reason = "no versionTitle/text"
+    elif language is None:
+        # The importer refuses to guess and aborts the whole build, so it must be seen.
+        print(f"::warning::{full} has no actualLanguage - SeforimLibrary's import will fail on it")
+        reason = None
+    else:
+        # `language` is "he" in every version file; only actualLanguage tells the truth.
+        reason = None if language == "he" else f"actualLanguage={language}"
+    return VersionFile(title, he_title, reason)
 
 
 def load_versions_blacklist(path):
@@ -387,26 +427,33 @@ def is_version_blacklisted(book_en, book_he, ver_en, ver_he, global_keys, per_bo
 
 
 def diff_versions(old, new, new_titles, exports_dir, book_blocked, vbl,
-                  version_titles=read_version_titles):
+                  read_file=read_version_file, importable_only=False):
     """Added per-version files not already excluded. Each: {book_en, book_he, version, exact}.
-    Skips versions of blacklisted books and already-blacklisted versions."""
+    Skips versions of blacklisted books and already-blacklisted versions, and with
+    importable_only every file the importer writes no row for (a foreign language, an
+    unusable file)."""
     old_recs, new_recs = version_records(old), version_records(new)
     added = sorted(set(new_recs) - set(old_recs))
     global_keys, per_book = vbl
-    out = []
+    out, skipped = [], []
     for label in added:
         rec = new_recs[label]
         book_en = rec["book_en"]
         book_he = new_titles.get(book_en)
         if book_blocked(book_en):
             continue  # whole book never imported → its versions are irrelevant
-        ver, he_ver = version_titles(exports_dir, rec["path"])
-        exact = ver is not None
-        if not exact:
-            ver = rec["filename"]  # best-effort fallback (warned above)
-        if is_version_blacklisted(book_en, book_he, ver, he_ver, global_keys, per_book):
+        file = read_file(exports_dir, rec["path"])
+        ver = file.title if file.title is not None else rec["filename"]  # best-effort fallback
+        if importable_only and file.not_imported:
+            skipped.append(f"{book_en} | {ver} ({file.not_imported})")
             continue
-        out.append({"book_en": book_en, "book_he": book_he, "version": ver, "exact": exact})
+        if is_version_blacklisted(book_en, book_he, ver, file.he_title, global_keys, per_book):
+            continue
+        out.append({"book_en": book_en, "book_he": book_he, "version": ver,
+                    "exact": file.title is not None})
+    if skipped:
+        print(f"🚫 {len(skipped)} new version(s) SeforimLibrary would not import — dropped from "
+              f"the forum copy: {'; '.join(skipped[:20])}")
     return out
 
 
@@ -609,7 +656,7 @@ def build_parser():
 # records.  Nothing here is mutated by a run (each run computes its own diff
 # and blacklist state), so sharing it cannot leak forum filtering into the
 # machine output.
-Inputs = namedtuple("Inputs", "old new new_titles old_titles old_recs new_recs version_titles")
+Inputs = namedtuple("Inputs", "old new new_titles old_titles old_recs new_recs read_version")
 
 
 def load_inputs(args):
@@ -625,13 +672,13 @@ def load_inputs(args):
     old_recs, new_recs = book_records(old), book_records(new)
     seen = {}
 
-    def version_titles(exports_dir, manifest_path):
+    def read_version(exports_dir, manifest_path):
         key = (exports_dir, manifest_path)
         if key not in seen:
-            seen[key] = read_version_titles(exports_dir, manifest_path)
+            seen[key] = read_version_file(exports_dir, manifest_path)
         return seen[key]
 
-    return Inputs(old, new, new_titles, old_titles, old_recs, new_recs, version_titles)
+    return Inputs(old, new, new_titles, old_titles, old_recs, new_recs, read_version)
 
 
 def main(argv=None):
@@ -647,16 +694,20 @@ def main(argv=None):
     if inputs is None:
         return 1
     if not args.forum_md:
+        # A single run is the display copy when it is given a blacklist to filter by.
+        args.importable_only = bool(args.blacklist or args.authors_blacklist or args.versions_blacklist)
         return generate(args, inputs)
 
     unfiltered = argparse.Namespace(**{
         **vars(args), "blacklist": "", "authors_blacklist": "", "versions_blacklist": "", "short_md": "",
+        "importable_only": False,
     })
     code = generate(unfiltered, inputs)
     if code:
         return code
     display = argparse.Namespace(**{
         **vars(args), "out_md": args.forum_md, "json_out": args.forum_json, "short_md": args.forum_short_md,
+        "importable_only": True,
     })
     return generate(display, inputs)
 
@@ -703,7 +754,7 @@ def generate(args, inputs):
     new_versions = diff_versions(
         old, new, new_titles, args.exports_dir,
         lambda en: bool(bl) and excluded(bl, current, en), versions_blacklist,
-        inputs.version_titles,
+        inputs.read_version, args.importable_only,
     ) if old else []
     if identities and (skipped := identities.not_imported()):
         print(f"::warning::{len(skipped)} book(s) SeforimLibrary would not import (no usable "
