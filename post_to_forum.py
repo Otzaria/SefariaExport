@@ -294,9 +294,10 @@ def unreadable_editions(editions, cap):
             f"ב־[SefariaExport]({EXPORTER_URL}) ולהריץ אותו שוב.\n{bullets(shown)}\n{rest}")
 
 
-def build_selection_post(diff, date, turn):
+def build_selection_post(diff, date, turn, resent=False):
     """'ספרים חדשים' post once SeforimLibrary approves books one by one: what waits for a decision,
-    what enters and what stays out by a rule.  `turn`: the number of the week, see capped()."""
+    what enters and what stays out by a rule.  `turn`: the number of the week, see capped().
+    `resent`: published again for an older release, whose build is long past."""
     selection = diff["selection"]
     of = lambda kind, decision: sorted((item for item in selection[kind] if item["decision"] == decision),
                                        key=lambda item: (item.get("he") or item["book_he"], item.get("title", "")))
@@ -319,9 +320,11 @@ def build_selection_post(diff, date, turn):
             segments.append(f"\n## ⛔ הבנייה תיעצר עד להכרעה\n{bullets(shown)}\n{rest}")
         if unreadable:
             segments.append(unreadable_editions(unreadable, new_cap))
-        waiting = ("מה שכאן **לא ייכנס** לספרייה עד שתתווסף לו שורה, ומופיע בכל הודעה עד שיוכרע. שורה שתיכנס לענף "
-                   "`otzaria` לפני שהבנייה מופעלת, בדרך כלל כחצי שעה אחרי ההודעה הזו, תיכלל כבר בבנייה הזו. מאוחר "
-                   f"יותר: בבנייה הבאה. [המדריך]({GUIDE_URL})\n")
+        when = ("שורה שתיכנס עכשיו לענף `otzaria` תיכלל בבנייה הבאה שתופעל." if resent else
+                "שורה שתיכנס לענף `otzaria` לפני שהבנייה מופעלת, בדרך כלל כחצי שעה אחרי ההודעה הזו, תיכלל כבר בבנייה "
+                "הזו. מאוחר יותר: בבנייה הבאה.")
+        waiting = ("מה שכאן **לא ייכנס** לספרייה עד שתתווסף לו שורה, ומופיע בכל הודעה עד שיוכרע. "
+                   f"{when} [המדריך]({GUIDE_URL})\n")
         segments.append("\n## צריך להחליט\n" + (waiting if books or editions else "אין מה להכריע.\n"))
         for heading, items, segment, cap in (
             ("ספרים חדשים", new_books, undecided_books, new_cap),
@@ -338,9 +341,10 @@ def build_selection_post(diff, date, turn):
         if alerts:
             shown, rest = capped(alerts, info_cap)
             segments.append(f"\n## לתשומת לב\n{bullets(shown)}\n{rest}")
+        since = ("ביום הייצוא. ההודעה נשלחת שוב, וייתכן שחלק ממה שבה כבר הוכרע." if resent else
+                 "בשעת ההודעה. שינוי בהם לפני הבנייה עשוי לשנות הכרעה.")
         segments.append(f"\nלפי [הרשימות]({source('SeforimLibrary', 'seforim_library')}) ו[ספרי אוצריא]"
-                        f"({source('otzaria-library', 'otzaria_library')}) בשעת ההודעה. שינוי בהם לפני הבנייה עשוי "
-                        "לשנות הכרעה.\n")
+                        f"({source('otzaria-library', 'otzaria_library')}) {since}\n")
         return segments
 
     # What needs no decision is cut first, then what was already announced.
@@ -349,12 +353,12 @@ def build_selection_post(diff, date, turn):
     return fitted(render, levels), bool(blockers or alerts or books or editions or any(entering) or any(staying))
 
 
-def build_new_books_thread_post(diff, date, turn=0):
+def build_new_books_thread_post(diff, date, turn=0, resent=False):
     selection = diff.get("selection")
     if selection is None:
         return build_new_books_post(diff, date)
     if "error" not in selection:
-        return build_selection_post(diff, date, turn)
+        return build_selection_post(diff, date, turn, resent)
     notice = ("\n## ⛔ אין כאן חלוקה למה שנכנס ולמה שמחכה להכרעה\n"
               f"{clipped(selection['error'])}\n\nספר או מהדורה חדשים שלא אושרו אינם נכנסים לספרייה. מה שמחכה להכרעה "
               "יופיע, עם שורות להדבקה, בהודעה הבאה שהחישוב שלה יצליח.\n")
@@ -464,7 +468,8 @@ def main():
     tag = args.tag or diff.get("new_tag", "")
 
     changes_text, has_changes = build_changes_post(diff, date)
-    new_books_text, has_new_books = build_new_books_thread_post(diff, date, turn=day.toordinal() // 7)
+    new_books_text, has_new_books = build_new_books_thread_post(
+        diff, date, turn=day.toordinal() // 7, resent=bool(args.as_of))
 
     if not (has_changes or has_new_books):
         print("⏭️  No book changes — skipping forum post.")

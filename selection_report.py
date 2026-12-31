@@ -205,7 +205,10 @@ def summarize(decisions, diff, old, new):
             held = bool(file) and edition["language"] is None and edition["decision"] == "undecided"
             if not (book["registered"] or held):
                 continue  # it follows the book
-            if (edition["registered"] and edition["decision"] == "allow") or edition["language"] not in (None, "he"):
+            if edition["registered"] and edition["decision"] == "allow":
+                continue
+            # A foreign edition is no news, unless the library holds it: then it leaves.
+            if edition["language"] not in (None, "he") and not edition["registered"]:
                 continue
             # An edition without a file is known only from the main text.
             fresh = is_new or ((folder, file.removesuffix(".json")) not in old_files if file

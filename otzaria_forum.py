@@ -4,6 +4,11 @@ import re
 import uuid
 
 
+# Seconds to connect, and to wait for more of the answer.  The release job goes on to dispatch the
+# next stage only after this client is done, so a hung forum must not hold it.
+TIMEOUT = (10, 60)
+
+
 class ForumPostError(RuntimeError):
     """The forum answered the request but refused to create the post.
 
@@ -58,7 +63,7 @@ class OtzariaForumClient:
         return None
 
     def fetch_csrf_token(self):
-        login_page = self.session.get(f"{self.base_url}/login", headers=self.headers)
+        login_page = self.session.get(f"{self.base_url}/login", headers=self.headers, timeout=TIMEOUT)
         self.csrf_token = self.extract_csrf_token(login_page.text)
 
     def login(self):
@@ -79,13 +84,16 @@ class OtzariaForumClient:
             "x-csrf-token": self.csrf_token,
         })
 
-        response = self.session.post(f"{self.base_url}/login", headers=login_headers, data=login_data)
+        response = self.session.post(f"{self.base_url}/login", headers=login_headers, data=login_data,
+                                     timeout=TIMEOUT)
         if response.status_code != 200:
             raise ValueError(f"Login failed with status code {response.status_code}")
         print("Login successful")
 
     def send_post(self, content, topic_id, to_pid=None):
-        """Create a post, or raise ForumPostError if the forum refused it."""
+        """Create a post, or raise ForumPostError if the forum refused it.
+
+        A timeout raises requests' own error instead: the post may exist, so it is not a refusal."""
         post_url = f"{self.base_url}/api/v3/topics/{topic_id}"
         post_headers = self.headers.copy()
         post_headers.update({
@@ -99,7 +107,7 @@ class OtzariaForumClient:
             "content": content,
             "toPid": to_pid,
         }
-        response = self.session.post(post_url, json=data, headers=post_headers)
+        response = self.session.post(post_url, json=data, headers=post_headers, timeout=TIMEOUT)
         try:
             payload = response.json()
         except ValueError:
@@ -121,7 +129,7 @@ class OtzariaForumClient:
         logout_url = f"{self.base_url}/logout"
         logout_headers = self.headers.copy()
         logout_headers.update({"x-csrf-token": self.csrf_token})
-        response = self.session.post(logout_url, headers=logout_headers)
+        response = self.session.post(logout_url, headers=logout_headers, timeout=TIMEOUT)
         if response.status_code == 200:
             print("Logout successful")
         else:

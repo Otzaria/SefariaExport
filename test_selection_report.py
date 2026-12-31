@@ -100,6 +100,12 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual({("B", "undecided", True), ("C", "reject", True), ("Waiting", "undecided", False)},
                          self.names(result, "editions"))
 
+    def test_an_edition_of_the_library_that_sefaria_now_calls_foreign_is_told_that_it_leaves(self):
+        old = {path("Old"): "1", path("Old", "A"): "2"}
+        result = summarize([book("Old", "allow", True, [edition("A", "reject", True, language="yi")])], old, old)
+        self.assertEqual({("A", "reject", False)}, self.names(result, "editions"))
+        self.assertTrue(result["editions"][0]["registered"])
+
     def test_an_edition_without_a_file_is_new_when_the_text_changed(self):
         editions = [edition("Merged only", "undecided", file="", language=None)]
         for text, new in (("1", False), ("2", True)):
