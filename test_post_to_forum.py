@@ -6,15 +6,18 @@ script printed "✅ Posted" for that refusal — so every "new books" post was
 lost silently for eleven consecutive releases.
 """
 import contextlib
+import http.server
 import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import date
 from pathlib import Path
 from unittest import mock
 
+import otzaria_forum
 import post_to_forum
 from otzaria_forum import ForumPostError
 
@@ -181,6 +184,59 @@ class SendPostStatusTest(unittest.TestCase):
         self.assertFalse(caught.exception.retryable)
 
 
+class HungForumTest(unittest.TestCase):
+    """The release dispatches the next stage only after the forum step, so nothing may wait forever."""
+
+    def test_no_request_waits_forever(self):
+        client = otzaria_forum.OtzariaForumClient("u", "p")
+        client.session = mock.Mock()
+        client.session.get.return_value.text = '<script>{"csrf_token":"t"}</script>'
+        client.session.post.return_value = mock.Mock(status_code=200, json=lambda: ok())
+        with contextlib.redirect_stdout(io.StringIO()):
+            client.login()
+            client.send_post("x", 1994)
+            client.logout()
+        calls = client.session.get.call_args_list + client.session.post.call_args_list
+        self.assertEqual(4, len(calls))
+        self.assertEqual({otzaria_forum.TIMEOUT}, {call.kwargs.get("timeout") for call in calls})
+
+    def test_the_step_is_bounded_and_leaves_room_for_every_attempt(self):
+        attempts, delay = post_to_forum.DEFAULT_POST_ATTEMPTS, post_to_forum.DEFAULT_POST_DELAY_SECONDS
+        # The login page, the login, every attempt and the logout, with the growing waits between attempts.
+        longest = (3 + attempts) * sum(otzaria_forum.TIMEOUT) + delay * (2 ** (attempts - 1) - 1)
+        for name in ("release.yml", "publish-recovery.yml"):
+            text = (Path(__file__).parent / ".github/workflows" / name).read_text(encoding="utf-8")
+            step = text.split("- name: Announce new books and new versions on the forum\n")[1].split("- name: ")[0]
+            minutes = [int(line.split()[1]) for line in step.splitlines() if line.strip().startswith("timeout-minutes:")]
+            self.assertEqual([10], minutes, name)
+            self.assertLess(longest, minutes[0] * 60)
+
+    def test_a_post_that_was_received_and_never_answered_is_sent_once(self):
+        received, release = [], threading.Event()
+
+        class Hung(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(self.rfile.read(int(self.headers["Content-Length"])))
+                release.wait(20)
+
+            def log_message(self, *arguments):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hung)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = otzaria_forum.OtzariaForumClient("u", "p")
+        client.base_url = f"http://127.0.0.1:{server.server_port}"
+        client.session.trust_env = False
+        with mock.patch.object(otzaria_forum, "TIMEOUT", (5, 0.3)), contextlib.redirect_stdout(io.StringIO()) as out:
+            failed = post_to_forum.send_posts(client, [("a", 1994, "x")], delay=0.01, attempts=4)
+        self.assertEqual(["a"], failed)
+        self.assertEqual(1, len(received))
+        self.assertIn("undetermined outcome", out.getvalue())
+
+
 class PostSelectionTest(unittest.TestCase):
     """`--only` / `--as-of` exist so a lost post can be re-published faithfully."""
 
@@ -304,6 +360,28 @@ class SelectionPostTest(unittest.TestCase):
     def section(self, text, heading):
         self.assertIn(f"## {heading}\n", text)
         return text.split(f"## {heading}\n")[1].split("\n## ")[0]
+
+    def test_a_post_that_is_sent_again_does_not_promise_the_build_that_already_ran(self):
+        diff = {"new_tag": "t", "has_baseline": True, "books": {"added": []}, "selection": {
+            "inputs": {"seforim_library": "abc", "otzaria_library": "def", "fordb": "f"}, "blockers": [], "alerts": [],
+            "books": [selected("ממתין", "undecided")], "editions": []}}
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "diff.json"
+            file.write_text(json.dumps(diff), encoding="utf-8")
+            texts = []
+            for arguments in ([], ["--as-of", "2026-12-31"]):
+                with mock.patch("sys.argv", ["post_to_forum.py", str(file), "--only", "new-books", *arguments]), \
+                     mock.patch.dict("os.environ", {"POST_TO_FORUM": "false"}), \
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(0, post_to_forum.main())
+                texts.append(out.getvalue())
+        first, again = texts
+        for promise in ("כחצי שעה אחרי ההודעה הזו", "בבנייה הזו", "לפני הבנייה עשוי"):
+            self.assertIn(promise, first)
+            self.assertNotIn(promise, again)
+        self.assertIn("תיכלל בבנייה הבאה", again)
+        self.assertIn("ההודעה נשלחת שוב", again)
+        self.assertNotIn("ההודעה נשלחת שוב", first)
 
     def test_each_item_is_in_the_group_of_its_decision(self):
         text, content = self.post([selected("ממתין", "undecided"), selected("נכנס", "allow"),

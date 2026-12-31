@@ -423,6 +423,7 @@ jobs:
       - name: Announce new books and new versions on the forum
         if: ${{ inputs.post_to_forum }}
         continue-on-error: true
+        timeout-minutes: 10
         env:
           USER_NAME: ${{ secrets.USER_NAME }}
           PASSWORD: ${{ secrets.PASSWORD }}
